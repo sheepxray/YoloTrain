@@ -91,7 +91,7 @@ class YoloTrainWorker(RemoteWorker):
     def __init__(self, *args, dataset_builder=None, build_lock=None, **kwargs):
         super().__init__(*args, **kwargs)
         # 只有 YoloTrain 训练端能读取本机标注数据，注册时把这项能力带给 Collaboration 管理端。
-        self.extra_capabilities = {"local_dataset": True}
+        self.extra_capabilities = {"local_dataset": True, "auto_best": True}
         self.dataset_builder = dataset_builder
         self.build_lock = build_lock or threading.Lock()
 

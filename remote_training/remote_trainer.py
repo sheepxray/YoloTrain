@@ -34,26 +34,55 @@ def resolve_model(model: str, weights_dir: str) -> str:
     return model
 
 
+def metric_score(metrics: dict) -> float | None:
+    """自动寻优评分：优先验证集 mAP50-95，其次 mAP50，最后取第一个数值指标。"""
+    if not isinstance(metrics, dict):
+        return None
+    for key in ("metrics/mAP50-95(B)", "metrics/mAP50(B)", "fitness"):
+        try:
+            value = float(metrics.get(key))
+        except (TypeError, ValueError):
+            continue
+        return value
+    for value in metrics.values():
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def run_simulate(args, report) -> int:
     epochs = max(1, int(args.epochs))
     seconds = max(0.5, float(args.sim_seconds))
     per_epoch = seconds / epochs
-    report(state="running", epoch=0, epochs=epochs, percent=0.0, message="[simulate] 准备训练")
+    auto_best = bool(getattr(args, "auto_best", False))
+    patience = max(1, int(getattr(args, "patience", 0) or 0)) if auto_best else 0
+    report(state="running", epoch=0, epochs=epochs, percent=0.0, auto_best=auto_best,
+           message="[simulate] 准备自动寻优训练" if auto_best else "[simulate] 准备训练")
     for ep in range(1, epochs + 1):
         time.sleep(per_epoch)
         percent = round(ep * 100.0 / epochs, 2)
+        metrics = {"metrics/mAP50(B)": round(0.5 + 0.3 * ep / epochs, 4), "metrics/mAP50-95(B)": round(0.3 + 0.2 * ep / epochs, 4)}
+        message = "epoch %d/%d" % (ep, epochs)
+        if auto_best:
+            message = "自动寻优 · 第 %d/%d 轮 · 当前最优 %.4f" % (ep, epochs, metrics["metrics/mAP50-95(B)"])
         report(
             state="running", epoch=ep, epochs=epochs, percent=percent,
-            metrics={"metrics/mAP50(B)": round(0.5 + 0.3 * ep / epochs, 4), "metrics/mAP50-95(B)": round(0.3 + 0.2 * ep / epochs, 4)},
-            message="epoch %d/%d" % (ep, epochs),
+            metrics=metrics, auto_best=auto_best, best_epoch=ep, best_score=metrics["metrics/mAP50-95(B)"],
+            message=message,
         )
+    final_metrics = {"metrics/mAP50(B)": 0.8, "metrics/mAP50-95(B)": 0.5}
     report(
-        state="done", epoch=epochs, epochs=epochs, percent=100.0, message="训练完成（模拟）",
+        state="done", epoch=epochs, epochs=epochs, percent=100.0,
+        message="自动寻优完成（模拟）" if auto_best else "训练完成（模拟）",
         result={
             "simulated": True, "best_weights": "simulated://weights/best.pt", "last_weights": "simulated://weights/last.pt",
             "save_dir": str(Path(args.job_dir) / "run"), "run_name": args.name, "model": args.model, "imgsz": args.imgsz,
+            "auto_best": auto_best, "early_stopped": False, "best_epoch": epochs,
+            "best_fitness": final_metrics["metrics/mAP50-95(B)"], "epochs": epochs, "patience": patience,
         },
-        metrics={"metrics/mAP50(B)": 0.8, "metrics/mAP50-95(B)": 0.5},
+        metrics=final_metrics,
     )
     return 0
 
@@ -69,6 +98,8 @@ def main() -> int:
     ap.add_argument("--job-dir", required=True)
     ap.add_argument("--name", default="train")
     ap.add_argument("--weights-dir", default="")
+    ap.add_argument("--auto-best", action="store_true", help="一键训练到最佳：验证集早停并按最优权重收尾")
+    ap.add_argument("--patience", type=int, default=0, help="自动寻优早停耐心轮数（0=按总轮次自动计算）")
     ap.add_argument("--simulate", action="store_true")
     ap.add_argument("--sim-seconds", type=float, default=6.0)
     args = ap.parse_args()
@@ -91,25 +122,45 @@ def main() -> int:
             report(state="error", message=str(exc))
             return 1
 
-    report(state="starting", epoch=0, epochs=args.epochs, percent=0, message="正在导入 ultralytics / torch ...")
+    auto_best = bool(args.auto_best)
+    epochs = max(1, int(args.epochs))
+    patience = 0
+    if auto_best:
+        patience = int(args.patience or 0)
+        if patience <= 0:
+            patience = max(20, min(60, round(epochs * 0.1)))
+    report(state="starting", epoch=0, epochs=epochs, percent=0, auto_best=auto_best,
+           message=("自动寻优 · 最多 %d 轮，验证指标 %d 轮无提升即早停" % (epochs, patience))
+           if auto_best else "正在导入 ultralytics / torch ...")
     try:
         import torch  # noqa: F401
         from ultralytics import YOLO
 
         model_path = resolve_model(args.model, args.weights_dir)
-        report(state="starting", epoch=0, epochs=args.epochs, percent=0, message="加载模型 " + model_path)
+        report(state="starting", epoch=0, epochs=epochs, percent=0, message="加载模型 " + model_path)
         model = YOLO(model_path)
+        best_score = None
+        best_epoch = 0
+        best_metrics: dict = {}
+        last_metrics: dict = {}
 
         def on_fit_epoch_end(trainer):
+            nonlocal best_score, best_epoch, best_metrics, last_metrics
             try:
                 ep = int(trainer.epoch) + 1
-                total = int(trainer.epochs) or args.epochs
+                total = int(trainer.epochs) or epochs
                 metrics = {}
                 for k, v in (getattr(trainer, "metrics", None) or {}).items():
                     try:
                         metrics[k] = float(v)
                     except Exception:
                         pass
+                last_metrics = dict(metrics)
+                score = metric_score(metrics)
+                if score is not None and (best_score is None or score > best_score):
+                    best_score = score
+                    best_epoch = ep
+                    best_metrics = dict(metrics)
                 losses = {}
                 try:
                     li = getattr(trainer, "loss_items", None)
@@ -120,16 +171,23 @@ def main() -> int:
                             losses[nm] = round(float(x), 5)
                 except Exception:
                     pass
+                message = "epoch %d/%d" % (ep, total)
+                if auto_best:
+                    message = "自动寻优 · 第 %d/%d 轮" % (ep, total)
+                    if best_epoch:
+                        message += " · 当前最优第 %d 轮 %.4f" % (best_epoch, best_score)
                 report(state="running", epoch=ep, epochs=total,
                        percent=round(ep * 100.0 / total, 2),
-                       metrics=metrics, losses=losses, message="epoch %d/%d" % (ep, total))
+                       metrics=metrics, losses=losses, auto_best=auto_best,
+                       best_epoch=best_epoch, best_score=best_score,
+                       best_metrics=best_metrics, message=message)
             except Exception:
                 traceback.print_exc()
 
         model.add_callback("on_fit_epoch_end", on_fit_epoch_end)
-        model.train(
+        train_kwargs = dict(
             data=args.data,
-            epochs=args.epochs,
+            epochs=epochs,
             imgsz=args.imgsz,
             batch=args.batch,
             device=args.device,
@@ -140,12 +198,35 @@ def main() -> int:
             seed=42,
             plots=True,
         )
+        if auto_best:
+            train_kwargs["patience"] = patience
+        model.train(**train_kwargs)
+        trainer = getattr(model, "trainer", None)
+        trained_epochs = max(1, min(epochs, int(getattr(trainer, "epoch", epochs - 1)) + 1))
+        early_stopped = bool(auto_best and trained_epochs < epochs)
         save_dir = str(getattr(model.trainer, "save_dir", ""))
         best = str(Path(save_dir) / "weights" / "best.pt")
         last = str(Path(save_dir) / "weights" / "last.pt")
+        final_metrics = best_metrics if (auto_best and best_metrics) else last_metrics
+        message = "训练完成"
+        if auto_best:
+            message = "自动寻优完成"
+            if early_stopped:
+                message += "（验证指标连续 %d 轮无提升，第 %d 轮早停）" % (patience, trained_epochs)
+            else:
+                message += "（已训练至 %d 轮上限）" % epochs
+            if best_epoch:
+                message += "，最优第 %d 轮" % best_epoch
+        result = {
+            "best_weights": best, "last_weights": last, "save_dir": save_dir, "run_name": args.name,
+            "model": args.model, "imgsz": args.imgsz, "auto_best": auto_best,
+            "early_stopped": early_stopped, "best_epoch": best_epoch or trained_epochs,
+            "best_fitness": best_score, "epochs": trained_epochs, "requested_epochs": epochs,
+            "patience": patience if auto_best else None,
+        }
         report(
-            state="done", epoch=args.epochs, epochs=args.epochs, percent=100.0, message="训练完成",
-            result={"best_weights": best, "last_weights": last, "save_dir": save_dir, "run_name": args.name, "model": args.model, "imgsz": args.imgsz},
+            state="done", epoch=trained_epochs, epochs=epochs, percent=100.0, message=message,
+            result=result, metrics=final_metrics,
         )
         return 0
     except Exception as exc:

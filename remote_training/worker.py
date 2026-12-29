@@ -31,10 +31,24 @@ from pathlib import Path
 
 try:  # 作为包导入（YoloTrain / 独立服务）
     from .resources import ResourceMonitor
+    from .model_release import (
+        DEFAULT_REPO,
+        build_manifest,
+        clean_error,
+        model_asset,
+        publish_model_release,
+    )
 except ImportError:  # 直接以脚本方式运行 remote_training/worker.py
     from resources import ResourceMonitor
+    from model_release import (
+        DEFAULT_REPO,
+        build_manifest,
+        clean_error,
+        model_asset,
+        publish_model_release,
+    )
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 JOB_ID_RE = re.compile(r"^rt_[0-9a-f]{16}$")
 DEFAULT_SERVER = "https://relaydsh.sadcgame.top/collaboration"
 TRAINER_SCRIPT = Path(__file__).resolve().with_name("remote_trainer.py")
@@ -96,10 +110,13 @@ class ApiClient:
         _, data = self._request("GET", f"/api/remote/worker/poll?wait={int(wait)}", None, timeout=wait + 25)
         return data
 
-    def heartbeat(self, job_id: str = "", resources: dict | None = None) -> dict:
+    def heartbeat(self, job_id: str = "", resources: dict | None = None,
+                  capabilities: dict | None = None) -> dict:
         body = {"job_id": job_id}
         if isinstance(resources, dict):
             body["resources"] = resources
+        if isinstance(capabilities, dict):
+            body["capabilities"] = capabilities
         _, data = self._request("POST", "/api/remote/worker/heartbeat", body, timeout=15)
         return data
 
@@ -134,9 +151,44 @@ class ApiClient:
                 message = f"下载数据集失败（HTTP {exc.code}）"
             raise RemoteCallError(message)
 
+    def upload_model(self, job_id: str, path: Path, sha256: str, size: int,
+                     max_bytes: int = 2 * 1024 * 1024 * 1024) -> dict:
+        """训练端直传失败时，把已经生成的模型权重回传到 Collaboration 服务端。"""
+        url = self.base_url + f"/api/remote/worker/jobs/{job_id}/model"
+        headers = {
+            "User-Agent": "yolo-remote-training/" + VERSION,
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(int(size)),
+            "X-Model-Sha256": sha256,
+            "X-Model-Size": str(int(size)),
+        }
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        sent = 0
+        with open(path, "rb") as fh:
+            try:
+                req = urllib.request.Request(url, data=fh, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=600) as resp:
+                    raw = resp.read()
+                    return json.loads(raw.decode("utf-8")) if raw else {}
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403):
+                    raise AuthError("凭证无效或已吊销")
+                try:
+                    body = json.loads(exc.read().decode("utf-8") or "{}")
+                    message = body.get("error") or f"上传模型失败（HTTP {exc.code}）"
+                except Exception:
+                    message = f"上传模型失败（HTTP {exc.code}）"
+                raise RemoteCallError(message)
+            except RemoteCallError:
+                raise
+            except Exception as exc:
+                raise RemoteCallError(f"上传模型到 Collaboration 服务端失败：{exc}")
+
 
 def detect_capabilities() -> dict:
-    caps = {"platform": platform.system(), "python": platform.python_version(), "trainer": "ultralytics", "gpu": "", "cuda": False}
+    caps = {"platform": platform.system(), "python": platform.python_version(), "trainer": "ultralytics",
+            "gpu": "", "cuda": False, "auto_best": True}
     exe = shutil.which("nvidia-smi")
     if exe:
         try:
@@ -222,7 +274,8 @@ class RemoteWorker:
     def __init__(self, server: str, name: str, work_dir: Path, pair_code: str = "", simulate: bool = False,
                  sim_seconds: float = 6.0, poll_wait: float = 15.0, heartbeat_interval: float = 5.0,
                  python: str | None = None, weights_dir: str = "", trainer_script: Path | None = None,
-                 on_event=None, resource_monitor: ResourceMonitor | None = None):
+                 on_event=None, resource_monitor: ResourceMonitor | None = None,
+                 github_repo: str = DEFAULT_REPO, github_gh: str = "", github_token_file: str = ""):
         self.client = ApiClient(server)
         self.server = self.client.base_url
         self.name = (name or socket.gethostname())[:64]
@@ -237,6 +290,14 @@ class RemoteWorker:
         self.weights_dir = weights_dir
         self.trainer_script = trainer_script or TRAINER_SCRIPT
         self.on_event = on_event
+        # 训练完成后模型发布：先由本机直传 GitHub Release，失败再回传 Collaboration 服务端兜底
+        self.github_repo = (
+            github_repo or os.environ.get("YOLO_MODEL_RELEASE_REPO") or DEFAULT_REPO
+        ).strip() or DEFAULT_REPO
+        self.github_gh = (github_gh or os.environ.get("YOLO_GITHUB_GH") or "").strip()
+        self.github_token_file = (
+            github_token_file or os.environ.get("YOLO_GITHUB_TOKEN_FILE") or ""
+        ).strip()
         # 资源监控采样器：心跳时附带 CPU / 内存 / GPU 显存快照
         self.resource_monitor = resource_monitor
         self.state_file = self.work_dir / "worker_state.json"
@@ -251,6 +312,7 @@ class RemoteWorker:
         # 子类可追加能力标记（如 YoloTrain 训练端的 local_dataset=True），注册时合并进 capabilities。
         self.extra_capabilities: dict = {}
         self._stop = threading.Event()
+        self._cached_capabilities: dict | None = None
         self._load_state()
 
     # ------------------------------------------------------------ 状态持久化
@@ -296,12 +358,20 @@ class RemoteWorker:
                 pass
 
     # ------------------------------------------------------------ 注册
+    def _capabilities(self) -> dict:
+        if self._cached_capabilities is None:
+            caps = detect_capabilities()
+            caps.update(self.extra_capabilities or {})
+            self._cached_capabilities = caps
+        return self._cached_capabilities
+
+    def _heartbeat(self, job_id: str = "") -> dict:
+        return self.client.heartbeat(job_id, self.collect_resources(), self._capabilities())
+
     def register(self) -> None:
         if not self.pair_code:
             raise AuthError("没有可用的节点凭证，且未提供配对码")
-        capabilities = detect_capabilities()
-        capabilities.update(self.extra_capabilities or {})
-        data = self.client.register(self.pair_code, self.name, capabilities=capabilities)
+        data = self.client.register(self.pair_code, self.name, capabilities=self._capabilities())
         self.worker_id = data["worker_id"]
         self.token = data["token"]
         self.client.token = self.token
@@ -334,7 +404,7 @@ class RemoteWorker:
         params = job.get("params") or {}
         epochs = int(params.get("epochs") or job.get("epochs") or 1)
         self.current_job = job_id
-        self._log(f"领取任务 {job_id}：model={params.get('model')} epochs={epochs} imgsz={params.get('imgsz')} batch={params.get('batch')} device={params.get('device')}")
+        self._log(f"领取任务 {job_id}：model={params.get('model')} epochs={epochs} imgsz={params.get('imgsz')} batch={params.get('batch')} device={params.get('device')} auto_best={bool(params.get('auto_best'))}")
         job_dir = self.work_dir / "jobs" / job_id
         dataset_dir = job_dir / "dataset"
         zip_path = job_dir / "dataset.zip"
@@ -395,6 +465,148 @@ class RemoteWorker:
         except Exception as exc:
             self._log(f"回传失败状态未成功：{exc}")
 
+    # ------------------------------------------------------------ 训练模型发布
+    def _gh_executable(self) -> str:
+        if self.github_gh:
+            return self.github_gh
+        found = shutil.which("gh")
+        if found:
+            return found
+        for candidate in (r"C:\Program Files\GitHub CLI\gh.exe", r"C:\Program Files (x86)\GitHub CLI\gh.exe"):
+            if Path(candidate).is_file():
+                return candidate
+        return "gh"
+
+    def _finalize_model(self, job_id: str, job_dir: Path, progress: dict,
+                        params: dict, epochs: int) -> tuple[dict, dict]:
+        """训练成功后按三级链路保存模型：本机直传 GitHub → 回传服务端 → FRP 发布。
+
+        本方法只负责前两级：本机直传成功直接把发布结果写进 result；失败则把权重回传
+        Collaboration 服务端，并把 ``model_release.status`` 置为 ``server_received``，
+        由服务端继续尝试「服务端直传 → FRP 线路」。训练本身仍按 done 收尾。
+        """
+        result = dict(progress.get("result") or {})
+        metrics = progress.get("metrics") or {}
+        weights = str(result.get("best_weights") or result.get("last_weights") or result.get("best") or "")
+        release = {"status": "skipped", "route": "none", "repository": self.github_repo}
+        if self.simulate:
+            release["reason"] = "模拟训练不生成真实权重文件，跳过模型发布"
+            result["model_release"] = release
+            return result, metrics
+        if not weights or not Path(weights).is_file():
+            release["status"] = "failed"
+            release["error"] = "训练结果缺少可发布的权重文件"
+            result["model_release"] = release
+            self._log(f"任务 {job_id} 模型发布跳过：未找到权重文件 {weights or '(空)'}")
+            return result, metrics
+
+        asset_name = model_asset(job_id)
+        package_dir = job_dir / "release"
+        package = package_dir / asset_name
+        try:
+            package_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(weights, package)
+        except OSError as exc:
+            release["status"] = "failed"
+            release["error"] = "整理模型发布文件失败：" + clean_error(exc)
+            result["model_release"] = release
+            return result, metrics
+
+        metadata = {
+            "best_epoch": result.get("best_epoch"),
+            "epochs": result.get("epochs"),
+            "requested_epochs": result.get("requested_epochs"),
+            "early_stopped": result.get("early_stopped"),
+            "auto_best": result.get("auto_best"),
+            "best_fitness": result.get("best_fitness"),
+            "patience": result.get("patience"),
+            "metrics": metrics,
+            "params": params,
+            "worker_name": self.name,
+            "model": result.get("model"),
+            "imgsz": result.get("imgsz"),
+        }
+        try:
+            manifest = build_manifest(job_id, package, metadata, self.github_repo)
+        except Exception as exc:
+            release["status"] = "failed"
+            release["error"] = "生成模型发布清单失败：" + clean_error(exc)
+            result["model_release"] = release
+            return result, metrics
+        base_release = {
+            "repository": manifest["repository"],
+            "tag": manifest["tag"],
+            "asset_name": manifest["asset_name"],
+            "size": manifest["size"],
+            "sha256": manifest["sha256"],
+        }
+
+        # 第一级：训练端（本机）直传 GitHub Release
+        try:
+            self._post_status(job_id, {
+                "status": "running", "percent": 100.0,
+                "epoch": int(result.get("epochs") or epochs), "epochs": int(max(epochs, result.get("epochs") or epochs)),
+                "message": "训练完成，正在由训练端直传模型到 GitHub Release…",
+            })
+        except AuthError:
+            raise
+        except Exception:
+            pass
+        try:
+            published = publish_model_release(
+                package, manifest, gh_path=self._gh_executable(),
+                timeout=3600, token_file=self.github_token_file,
+            )
+            release = dict(base_release)
+            release.update(published)
+            release["route"] = "worker_direct"
+            release["worker_direct_error"] = ""
+            result["model_release"] = release
+            self._log(f"任务 {job_id} 模型已由训练端直传 GitHub Release：{published.get('release_url')}")
+            return result, metrics
+        except AuthError:
+            raise
+        except Exception as exc:
+            direct_error = clean_error(exc)
+            self._log(f"任务 {job_id} 训练端直传模型失败，将回传 Collaboration 服务端：{direct_error}")
+
+        # 第二级：回传 Collaboration 服务端（192.168.3.25），由服务端继续直传 / FRP
+        try:
+            try:
+                self._post_status(job_id, {
+                    "status": "running", "percent": 100.0,
+                    "epoch": int(result.get("epochs") or epochs), "epochs": int(max(epochs, result.get("epochs") or epochs)),
+                    "message": "训练端直传失败，正在把模型权重回传到 Collaboration 服务端…",
+                })
+            except AuthError:
+                raise
+            except Exception:
+                pass
+            self.client.upload_model(job_id, package, manifest["sha256"], manifest["size"])
+            release = dict(base_release)
+            release.update({
+                "status": "server_received",
+                "route": "server",
+                "worker_direct_error": direct_error,
+            })
+            result["model_release"] = release
+            self._log(f"任务 {job_id} 模型权重已回传 Collaboration 服务端，等待服务端发布")
+        except AuthError:
+            raise
+        except Exception as exc:
+            upload_error = clean_error(exc)
+            release = dict(base_release)
+            release.update({
+                "status": "failed",
+                "route": "none",
+                "worker_direct_error": direct_error,
+                "server_upload_error": upload_error,
+                "error": "训练端直传失败，回传服务端也失败：" + upload_error,
+            })
+            result["model_release"] = release
+            self._log(f"任务 {job_id} 模型回传服务端失败：{upload_error}")
+        return result, metrics
+
     def _run_training(self, job_id: str, job_dir: Path, data_yaml: Path, params: dict, epochs: int) -> None:
         cmd = [
             self.python, str(self.trainer_script),
@@ -409,6 +621,14 @@ class RemoteWorker:
         ]
         if self.weights_dir:
             cmd += ["--weights-dir", self.weights_dir]
+        if params.get("auto_best") is True:
+            cmd += ["--auto-best"]
+            try:
+                patience = int(params.get("auto_patience") or 0)
+            except Exception:
+                patience = 0
+            if patience > 0:
+                cmd += ["--patience", str(patience)]
         if self.simulate:
             cmd += ["--simulate", "--sim-seconds", str(self.sim_seconds)]
         env = os.environ.copy()
@@ -458,7 +678,7 @@ class RemoteWorker:
                 if now - last_heartbeat >= self.heartbeat_interval:
                     last_heartbeat = now
                     try:
-                        hb = self.client.heartbeat(job_id, self.collect_resources())
+                        hb = self._heartbeat(job_id)
                     except AuthError:
                         raise
                     except Exception:
@@ -473,8 +693,7 @@ class RemoteWorker:
                 state = (progress or {}).get("state")
                 if state in ("running", "done") or state in ("starting", "error"):
                     if state == "done":
-                        result = progress.get("result") or {}
-                        metrics = progress.get("metrics") or {}
+                        result, metrics = self._finalize_model(job_id, job_dir, progress, params, epochs)
                         resp = self._post_status(job_id, {"status": "done", "result": result, "metrics": metrics,
                                                           "message": progress.get("message") or "训练完成"})
                         if not resp.get("already_terminal"):
@@ -522,9 +741,9 @@ class RemoteWorker:
                         progress = progress or {}
                     state = progress.get("state")
                     if state == "done":
-                        result = progress.get("result") or {}
+                        result, done_metrics = self._finalize_model(job_id, job_dir, progress, params, epochs)
                         self._post_status(job_id, {"status": "done", "result": result,
-                                                   "metrics": progress.get("metrics") or {},
+                                                   "metrics": done_metrics,
                                                    "message": progress.get("message") or "训练完成"})
                         self.jobs_done += 1
                         terminal_sent = True
@@ -574,7 +793,7 @@ class RemoteWorker:
                 elif data.get("type") == "idle":
                     # 长轮询自身会刷新服务端心跳；再做一次轻量心跳确认凭证仍有效
                     try:
-                        self.client.heartbeat("", self.collect_resources())
+                        self._heartbeat("")
                     except AuthError:
                         raise
                     except Exception:
@@ -593,7 +812,7 @@ class RemoteWorker:
                 time.sleep(min(backoff, 10.0))
                 backoff = min(backoff * 2, 10.0)
                 try:
-                    self.client.heartbeat("", self.collect_resources()) if self.client.token else None
+                    self._heartbeat("") if self.client.token else None
                 except AuthError:
                     self._clear_state()
                     return 2
@@ -618,6 +837,9 @@ def main(argv=None) -> int:
     ap.add_argument("--poll-wait", type=float, default=15.0, help="长轮询挂起秒数（服务端上限 25）")
     ap.add_argument("--heartbeat-interval", type=float, default=5.0, help="训练中心跳间隔（秒）")
     ap.add_argument("--weights-dir", default="", help="本地模型权重目录（离线训练时放置 yolo26n.pt 等）")
+    ap.add_argument("--github-repo", default=os.environ.get("YOLO_MODEL_RELEASE_REPO", DEFAULT_REPO), help="模型发布目标 GitHub 仓库（owner/repo）")
+    ap.add_argument("--github-gh", default=os.environ.get("YOLO_GITHUB_GH", ""), help="gh 可执行文件路径（默认自动探测）")
+    ap.add_argument("--github-token-file", default=os.environ.get("YOLO_GITHUB_TOKEN_FILE", ""), help="可选：包含 GitHub token 的凭证文件路径")
     ap.add_argument("--once", action="store_true", help="仅注册并做一次 poll 检查后退出（部署自检）")
     args = ap.parse_args(argv)
 
@@ -625,6 +847,7 @@ def main(argv=None) -> int:
         server=args.server, name=args.name, work_dir=Path(args.work_dir), pair_code=args.pair_code,
         simulate=args.simulate, sim_seconds=args.sim_seconds, poll_wait=args.poll_wait,
         heartbeat_interval=args.heartbeat_interval, weights_dir=args.weights_dir,
+        github_repo=args.github_repo, github_gh=args.github_gh, github_token_file=args.github_token_file,
     )
     if args.once:
         try:
