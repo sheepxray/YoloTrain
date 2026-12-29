@@ -386,12 +386,14 @@ function rmPrefill() {
     const saved = localStorage.getItem('yolo_remote_server');
     if (saved && !rmEl('rmServer').value) rmEl('rmServer').value = saved;
   } catch (e) {}
-  // 旧域名入口统一迁移到 FRP 发布的 Collaboration 正式入口（阿里云入口可手动填写）
-  if (rmEl('rmServer').value && rmEl('rmServer').value.indexOf('relaydsh.sadcgame.top') >= 0) {
-    rmEl('rmServer').value = 'https://collab.sadcgame.top/collaboration';
+  // 训练流量默认走 SakuraFrp TCP 隧道（ChromeBook 127.0.0.1:7871 -> dx.frp-run.com:17871）；
+  // 历史保存过 relaydsh / collab 旧入口的自动迁移到新入口。
+  const savedServer = rmEl('rmServer').value;
+  if (savedServer && (savedServer.indexOf('relaydsh.sadcgame.top') >= 0 || savedServer.indexOf('collab.sadcgame.top') >= 0)) {
+    rmEl('rmServer').value = 'https://dx.frp-run.com:17871/collaboration';
     try { localStorage.setItem('yolo_remote_server', rmEl('rmServer').value); } catch (e) {}
   }
-  if (!rmEl('rmServer').value) rmEl('rmServer').value = 'https://collab.sadcgame.top/collaboration';
+  if (!rmEl('rmServer').value) rmEl('rmServer').value = 'https://dx.frp-run.com:17871/collaboration';
 }
 function rmRenderStatus() {
   const st = RM.status || {};

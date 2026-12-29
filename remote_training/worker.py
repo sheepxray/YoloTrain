@@ -50,7 +50,7 @@ except ImportError:  # 直接以脚本方式运行 remote_training/worker.py
 
 VERSION = "1.1.0"
 JOB_ID_RE = re.compile(r"^rt_[0-9a-f]{16}$")
-DEFAULT_SERVER = "https://collab.sadcgame.top/collaboration"
+DEFAULT_SERVER = "https://dx.frp-run.com:17871/collaboration"
 TRAINER_SCRIPT = Path(__file__).resolve().with_name("remote_trainer.py")
 MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
 

@@ -64,7 +64,7 @@ set YOLO_WEB_PORT=7862 && python YoloTrain/app.py
 ### 2) 让 YoloTrain 作为 GPU 训练端连接
 
 1. 打开本地 YoloTrain 标注站，点击右上角 **「☁ 连接远程训练」**；
-2. 弹窗填入服务器地址（默认 `https://collab.sadcgame.top/collaboration`，经 Cloudflare+FRP 到 ChromeBook；需要阿里云兜底时可手动填 `https://106.14.205.112/collaboration`）、刚生成的配对码、本机名称（如「4090 训练机」）；
+2. 弹窗填入服务器地址（默认 `https://dx.frp-run.com:17871/collaboration`，经 SakuraFrp TCP 隧道直达 ChromeBook 上的 Collaboration 服务）、刚生成的配对码、本机名称（如「4090 训练机」）；
 3. 点「连接」→ 后端出站注册并启动后台工作线程；弹窗状态变为「已连接」，显示节点名/节点 ID；
 4. 管理端「远程训练」页的节点列表、在线训练节点统计随之更新，节点能力标记含「本机标注数据集」（`local_dataset`）；
 5. 弹窗「导出本机标注数据集 ZIP」可随时下载当前已标注数据的 train/val 打包（带 X-Dataset-Train / X-Dataset-Val 计数）；
@@ -147,6 +147,6 @@ python remote_training/deploy_verify.py   # 期望结尾输出 DEPLOY VERIFY PAS
 
 ## 已知边界
 
-- 远程训练节点默认地址 `https://collab.sadcgame.top/collaboration`，可通过 `--server` 或 YoloTrain 弹窗输入修改；旧 `relaydsh.sadcgame.top` 会自动迁移到新入口。
+- 远程训练节点默认地址 `https://dx.frp-run.com:17871/collaboration`（SakuraFrp TCP 隧道入口，ChromeBook 本地映射 `127.0.0.1:7871 -> 远程 17871`），可通过 `--server` 或 YoloTrain 弹窗输入修改；历史保存过 `relaydsh.sadcgame.top` / `collab.sadcgame.top` 的客户端会自动迁移到新入口。
 - 训练指标回传仅包含标量指标（数值类），权重/ONNX 等产物保留在节点工作目录，结果 JSON 里给出路径。
 - `--simulate` / `YOLO_REMOTE_SIMULATE=1` 只用于部署/联调验证，真实训练需要训练端主机具备 `ultralytics` 与对应 GPU 环境。

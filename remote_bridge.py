@@ -63,10 +63,11 @@ def _normalize_server(server: str) -> str:
         raise RemoteBridgeError("请填写 Collaboration 服务器地址")
     if not re.match(r"^https?://[^\s/]+", base):
         raise RemoteBridgeError("服务器地址需以 http:// 或 https:// 开头")
-    # 旧 relaydsh 域名入口迁移到 FRP 发布的 Collaboration 正式入口（不再强制走阿里云 IP）
-    m = re.match(r"^https?://relaydsh\.sadcgame\.top(?::\d+)?(/.*)?$", base, re.IGNORECASE)
+    # 训练流量默认走 SakuraFrp TCP 隧道（ChromeBook 127.0.0.1:7871 -> dx.frp-run.com:17871）；
+    # 历史上保存过 relaydsh / collab 旧入口的客户端自动迁到新入口。
+    m = re.match(r"^https?://(?:relaydsh|collab)\.sadcgame\.top(?::\d+)?(/.*)?$", base, re.IGNORECASE)
     if m:
-        base = "https://collab.sadcgame.top" + (m.group(1) or "")
+        base = "https://dx.frp-run.com:17871" + (m.group(1) or "/collaboration")
     if len(base) > 300:
         raise RemoteBridgeError("服务器地址过长")
     return base
@@ -77,7 +78,7 @@ def _friendly_net_error(exc: Exception) -> str:
     text = str(reason)
     hint = ""
     if isinstance(reason, (FileNotFoundError, ConnectionError)) or "EOF occurred" in text or "timed out" in text or "refused" in text.lower():
-        hint = "；请确认服务器地址可从本机访问（默认入口 https://collab.sadcgame.top/collaboration）"
+        hint = "；请确认服务器地址可从本机访问（默认入口 https://dx.frp-run.com:17871/collaboration）"
     return "无法连接协作服务：" + text + hint
 
 
