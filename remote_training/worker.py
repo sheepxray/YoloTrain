@@ -19,6 +19,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -53,6 +54,32 @@ JOB_ID_RE = re.compile(r"^rt_[0-9a-f]{16}$")
 DEFAULT_SERVER = "https://dx.frp-run.com:17871/collaboration"
 TRAINER_SCRIPT = Path(__file__).resolve().with_name("remote_trainer.py")
 MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
+SAKURA_FRP_TLS_HOST_SUFFIXES = (".frp-run.com", ".frp-six.com")
+
+
+def _ssl_context_for(base_url: str):
+    """HTTPS 证书校验策略。
+
+    SakuraFrp 的自动 HTTPS 使用节点动态生成的自签证书，因此只对 SakuraFrp 隧道域名
+    放行自签证书；其他域名保持 Python 默认的严格证书校验。可通过
+    ``YOLO_REMOTE_CA_FILE`` 指定可信 CA 证书，或用 ``YOLO_REMOTE_TLS_INSECURE=1``
+    显式跳过任意域名的证书校验。
+    """
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme != "https":
+        return None
+    cafile = (os.environ.get("YOLO_REMOTE_CA_FILE") or "").strip()
+    if cafile:
+        if not Path(cafile).is_file():
+            raise ValueError("YOLO_REMOTE_CA_FILE 指向的证书文件不存在：" + cafile)
+        return ssl.create_default_context(cafile=cafile)
+    if (os.environ.get("YOLO_REMOTE_TLS_INSECURE") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return ssl._create_unverified_context()
+    host = (parsed.hostname or "").lower()
+    if any(host.endswith(suffix) for suffix in SAKURA_FRP_TLS_HOST_SUFFIXES):
+        # 仅跳过 SakuraFrp 自动 HTTPS 的自签证书校验，握手仍使用 TLS。
+        return ssl._create_unverified_context()
+    return None
 
 
 class AuthError(Exception):
@@ -69,6 +96,7 @@ class ApiClient:
         if not re.match(r"^https?://", self.base_url):
             raise ValueError("服务器地址需以 http:// 或 https:// 开头")
         self.token = ""
+        self.ssl_context = _ssl_context_for(self.base_url)
 
     def _request(self, method: str, path: str, payload: dict | None = None, timeout: float = 30.0):
         url = self.base_url + path
@@ -81,7 +109,7 @@ class ApiClient:
             headers["Authorization"] = "Bearer " + self.token
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=self.ssl_context) as resp:
                 raw = resp.read()
                 return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
         except urllib.error.HTTPError as exc:
@@ -136,7 +164,7 @@ class ApiClient:
             headers["Authorization"] = "Bearer " + self.token
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+            with urllib.request.urlopen(req, timeout=120, context=self.ssl_context) as resp, open(dest, "wb") as fh:
                 total = 0
                 while True:
                     chunk = resp.read(256 * 1024)
@@ -173,7 +201,7 @@ class ApiClient:
         with open(path, "rb") as fh:
             try:
                 req = urllib.request.Request(url, data=fh, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=600) as resp:
+                with urllib.request.urlopen(req, timeout=600, context=self.ssl_context) as resp:
                     raw = resp.read()
                     return json.loads(raw.decode("utf-8")) if raw else {}
             except urllib.error.HTTPError as exc:

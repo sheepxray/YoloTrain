@@ -72,6 +72,8 @@ set YOLO_WEB_PORT=7862 && python YoloTrain/app.py
 
 无 GPU 联调可在启动 YoloTrain 前设置 `YOLO_REMOTE_SIMULATE=1`、`YOLO_REMOTE_SIM_SECONDS=1`，训练以模拟模式完成并回传进度。
 
+> 默认 FRP 入口使用 SakuraFrp「自动 HTTPS」动态生成的自签证书，训练节点只对 `*.frp-run.com` / `*.frp-six.com` 放行自签证书；其他域名仍使用系统严格证书校验。如需指定 CA 证书，设置 `YOLO_REMOTE_CA_FILE=<pem路径>`；临时对任意域名跳过校验可设置 `YOLO_REMOTE_TLS_INSECURE=1`。
+
 ### 3) 通用远程训练节点服务（可选，接收上传 ZIP 任务）
 
 ```bash
