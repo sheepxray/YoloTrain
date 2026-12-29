@@ -386,12 +386,12 @@ function rmPrefill() {
     const saved = localStorage.getItem('yolo_remote_server');
     if (saved && !rmEl('rmServer').value) rmEl('rmServer').value = saved;
   } catch (e) {}
-  // 旧域名入口遇到备案拦截，统一迁移到阿里云 IP HTTPS 入口
+  // 旧域名入口统一迁移到 FRP 发布的 Collaboration 正式入口（阿里云入口可手动填写）
   if (rmEl('rmServer').value && rmEl('rmServer').value.indexOf('relaydsh.sadcgame.top') >= 0) {
-    rmEl('rmServer').value = 'https://106.14.205.112/collaboration';
+    rmEl('rmServer').value = 'https://collab.sadcgame.top/collaboration';
     try { localStorage.setItem('yolo_remote_server', rmEl('rmServer').value); } catch (e) {}
   }
-  if (!rmEl('rmServer').value) rmEl('rmServer').value = 'https://106.14.205.112/collaboration';
+  if (!rmEl('rmServer').value) rmEl('rmServer').value = 'https://collab.sadcgame.top/collaboration';
 }
 function rmRenderStatus() {
   const st = RM.status || {};

@@ -34,6 +34,22 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _find_collab_root() -> Path:
+    """定位 yolo_collab 目录：YoloTrain 仓库可能与它并排存放，也可用 YOLO_COLLAB_ROOT 指定。"""
+    candidates = []
+    env_root = os.environ.get("YOLO_COLLAB_ROOT")
+    if env_root:
+        candidates.append(Path(env_root))
+    candidates += [ROOT.parent / "yolo_collab", ROOT / "yolo_collab"]
+    for cand in candidates:
+        if (cand / "app.py").is_file():
+            return cand
+    raise FileNotFoundError("未找到 yolo_collab/app.py，请设置 YOLO_COLLAB_ROOT")
+
+
+COLLAB_ROOT = _find_collab_root()
 # 直接以脚本运行本文件时 sys.path[0] 是 remote_training/ 目录，里面的 remote_training.py（旧模块）
 # 会遮蔽仓库根部的 remote_training 包（namespace package），导致 YoloTrain/remote_bridge.py 导入失败。
 # 统一移除脚本自身目录并把仓库根放到最前，使 `python remote_training/e2e_test.py` 与 `python -m` 行为一致。
@@ -132,8 +148,8 @@ def main() -> int:
     srv = None
     try:
         # ---------- 载入 Collaboration 应用并启动真实 HTTP 服务 ----------
-        sys.path.insert(0, str(ROOT / "yolo_collab"))
-        spec = importlib.util.spec_from_file_location("collab_app_e2e", ROOT / "yolo_collab" / "app.py")
+        sys.path.insert(0, str(COLLAB_ROOT))
+        spec = importlib.util.spec_from_file_location("collab_app_e2e", COLLAB_ROOT / "app.py")
         collab_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(collab_mod)
 
@@ -158,7 +174,7 @@ def main() -> int:
         os.environ["YOLO_WEB_DATA"] = str(tmp / "yolo_data")
         os.environ["YOLO_REMOTE_SIMULATE"] = "1"
         os.environ["YOLO_REMOTE_SIM_SECONDS"] = "1.0"
-        spec2 = importlib.util.spec_from_file_location("yolo_app_e2e", ROOT / "YoloTrain" / "app.py")
+        spec2 = importlib.util.spec_from_file_location("yolo_app_e2e", ROOT / "app.py")
         yolo_mod = importlib.util.module_from_spec(spec2)
         spec2.loader.exec_module(yolo_mod)
         (yolo_mod.DATA / "uploads").mkdir(parents=True, exist_ok=True)

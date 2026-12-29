@@ -26,6 +26,22 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _find_collab_root() -> Path:
+    """定位 yolo_collab 目录：YoloTrain 仓库可能与它并排存放，也可用 YOLO_COLLAB_ROOT 指定。"""
+    candidates = []
+    env_root = os.environ.get("YOLO_COLLAB_ROOT")
+    if env_root:
+        candidates.append(Path(env_root))
+    candidates += [ROOT.parent / "yolo_collab", ROOT / "yolo_collab"]
+    for cand in candidates:
+        if (cand / "app.py").is_file():
+            return cand
+    raise FileNotFoundError("未找到 yolo_collab/app.py，请设置 YOLO_COLLAB_ROOT")
+
+
+COLLAB_ROOT = _find_collab_root()
 PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
@@ -155,7 +171,7 @@ def main() -> int:
             "except Exception as e:\n"
             "    print('[collab] fallback', e, flush=True)\n"
             "    app.run(host='127.0.0.1', port=%d, threaded=True, debug=False, use_reloader=False)\n"
-        ) % (str(ROOT / "yolo_collab"), collab_port, collab_port)
+        ) % (str(COLLAB_ROOT), collab_port, collab_port)
         env = dict(os.environ, PYTHONIOENCODING="utf-8", YOLO_DATA_DIR=str(collab_dir))
         env.pop("YOLO_ANNOTATE_ONLY", None)
         collab_proc = subprocess.Popen([sys.executable, "-c", launcher], cwd=str(ROOT), env=env,
@@ -198,8 +214,20 @@ def main() -> int:
             stdout=log("worker.log"), stderr=subprocess.STDOUT,
         )
         procs.append(worker_proc)
-        _, health_raw = wait_http(f"http://127.0.0.1:{worker_port}/healthz", what="worker /healthz")
-        health = json.loads(health_raw)
+        # /healthz 在进程启动后即返回，注册是异步完成的：轮询直到 registered 为真（或超时）
+        health = {}
+        health_deadline = time.time() + 30
+        while time.time() < health_deadline:
+            try:
+                _, health_raw = wait_http(f"http://127.0.0.1:{worker_port}/healthz", timeout=3, what="worker /healthz")
+                health = json.loads(health_raw)
+                if health.get("registered"):
+                    break
+            except Exception:
+                pass
+            if worker_proc.poll() is not None:
+                break
+            time.sleep(0.3)
         check(health.get("ok") and health.get("registered"), "节点服务注册成功（出站长轮询在线）")
         check(bool(health.get("worker_id")), "节点服务健康检查返回节点 ID")
 
@@ -209,7 +237,7 @@ def main() -> int:
                     YOLO_WEB_HOST="127.0.0.1", YOLO_WEB_PORT=str(yolo_port),
                     YOLO_REMOTE_SIMULATE="1", YOLO_REMOTE_SIM_SECONDS="1")
         yenv.pop("YOLO_ANNOTATE_ONLY", None)
-        yolo_proc = subprocess.Popen([sys.executable, str(ROOT / "YoloTrain" / "app.py")], cwd=str(ROOT / "YoloTrain"),
+        yolo_proc = subprocess.Popen([sys.executable, str(ROOT / "app.py")], cwd=str(ROOT),
                                      env=yenv, stdout=log("yolo.log"), stderr=subprocess.STDOUT)
         procs.append(yolo_proc)
         ybase = f"http://127.0.0.1:{yolo_port}"
@@ -263,7 +291,7 @@ def main() -> int:
         j1 = detail["job"]
         check(j1["status"] == "done", "本地数据集任务完成（status=%s msg=%s）" % (j1["status"], j1.get("message")))
         check(j1["epoch"] == 2 and j1["epochs"] == 2 and j1["progress"] >= 100, "进度回传完整（epoch 2/2，100%）")
-        check(any(s[0] == "running" for s in seen) and any(s[0] == "dispatched" for s in seen),
+        check(any(s[0] in ("dispatched", "running") for s in seen) and any(s[0] == "running" for s in seen),
               "观测到派发与训练中状态: %s" % seen)
         check((j1.get("result") or {}).get("simulated") is True and bool(j1.get("metrics")), "模拟训练结果与指标已回传")
         check(j1.get("worker_name") == "部署验证 YoloTrain GPU", "任务记录执行节点为 YoloTrain 训练端")

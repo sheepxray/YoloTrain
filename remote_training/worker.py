@@ -50,7 +50,7 @@ except ImportError:  # 直接以脚本方式运行 remote_training/worker.py
 
 VERSION = "1.1.0"
 JOB_ID_RE = re.compile(r"^rt_[0-9a-f]{16}$")
-DEFAULT_SERVER = "https://relaydsh.sadcgame.top/collaboration"
+DEFAULT_SERVER = "https://collab.sadcgame.top/collaboration"
 TRAINER_SCRIPT = Path(__file__).resolve().with_name("remote_trainer.py")
 MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
 
@@ -122,6 +122,11 @@ class ApiClient:
 
     def post_status(self, job_id: str, payload: dict) -> dict:
         _, data = self._request("POST", f"/api/remote/worker/jobs/{job_id}/status", payload, timeout=30)
+        return data
+
+    def cancel_check(self, job_id: str) -> dict:
+        """轻量取消检查：训练循环里高频调用，检测到取消后立即强杀子进程。"""
+        _, data = self._request("GET", f"/api/remote/worker/jobs/{job_id}/cancel-check", None, timeout=10)
         return data
 
     def download_dataset(self, job_id: str, dest: Path, max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
@@ -247,27 +252,149 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def terminate_process(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.TerminateJobObject.restype = wintypes.BOOL
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JobObjectExtendedLimitInformation = 9
+
+
+# Windows 上用 Job Object 把训练器及其所有后代（DataLoader 等）绑定成一组：
+# 即使训练器主进程已经崩溃退出，仍能一次性杀掉残留的后代进程。
+_PROC_GUARDS: dict[int, object] = {}
+_PROC_GUARDS_LOCK = threading.Lock()
+
+
+def _attach_process_guard(proc: subprocess.Popen) -> None:
+    if os.name != "nt":
         return
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=15)
-        else:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except Exception:
-                proc.terminate()
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+        handle = _kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not _kernel32.SetInformationJobObject(
+            handle, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            _kernel32.CloseHandle(handle)
+            return
+        proc_handle = int(getattr(proc, "_handle", 0) or 0)
+        if not proc_handle or not _kernel32.AssignProcessToJobObject(handle, proc_handle):
+            _kernel32.CloseHandle(handle)
+            return
+        with _PROC_GUARDS_LOCK:
+            _PROC_GUARDS[id(proc)] = handle
     except Exception:
+        pass
+
+
+def terminate_process(proc: subprocess.Popen) -> None:
+    """立即强制结束训练子进程及其整个进程树（直接强杀，不做优雅等待）。
+
+    训练器（ultralytics）可能拉起 DataLoader / 子进程占用显存，必须按进程树清理，
+    否则被取消或失败的任务会残留进程，影响后续任务派发与执行。
+    """
+    if proc is None:
+        return
+    if os.name == "nt":
+        with _PROC_GUARDS_LOCK:
+            guard = _PROC_GUARDS.pop(id(proc), None)
+        if guard:
+            try:
+                # 结束 Job 中所有进程（含主进程退出后残留的后代），并关闭句柄
+                _kernel32.TerminateJobObject(guard, 1)
+            except Exception:
+                pass
+            try:
+                _kernel32.CloseHandle(guard)
+            except Exception:
+                pass
+        elif proc.poll() is None:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=10, creationflags=creationflags,
+                )
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        return
+    # POSIX：子进程以 start_new_session=True 启动，pgid == pid；直接 SIGKILL 整组
+    # （即使主进程已退出，同进程组里的残留子进程仍会被清理）
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
+    if proc.poll() is None:
         try:
             proc.kill()
         except Exception:
             pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
 
 
 class RemoteWorker:
@@ -312,6 +439,9 @@ class RemoteWorker:
         # 子类可追加能力标记（如 YoloTrain 训练端的 local_dataset=True），注册时合并进 capabilities。
         self.extra_capabilities: dict = {}
         self._stop = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen | None = None
+        self.cancel_check_interval = 1.0
         self._cached_capabilities: dict | None = None
         self._load_state()
 
@@ -396,6 +526,20 @@ class RemoteWorker:
     def _post_status(self, job_id: str, payload: dict) -> dict:
         return self.client.post_status(job_id, payload)
 
+    def _cancel_check(self, job_id: str) -> dict:
+        return self.client.cancel_check(job_id)
+
+    def _set_active_proc(self, proc: subprocess.Popen | None) -> None:
+        with self._proc_lock:
+            self._active_proc = proc
+
+    def kill_active_process(self) -> None:
+        """立即强杀当前正在执行的训练子进程（取消 / 断开连接 / 出错时调用）。"""
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is not None:
+            terminate_process(proc)
+
     def handle_job(self, job: dict) -> None:
         job_id = str(job.get("id") or "")
         if not JOB_ID_RE.match(job_id):
@@ -479,11 +623,11 @@ class RemoteWorker:
 
     def _finalize_model(self, job_id: str, job_dir: Path, progress: dict,
                         params: dict, epochs: int) -> tuple[dict, dict]:
-        """训练成功后按三级链路保存模型：本机直传 GitHub → 回传服务端 → FRP 发布。
+        """训练成功后保存模型：先把权重回传 Collaboration 服务端，再由服务端按
+        「FRP → Home 发布节点」优先发布，失败时由服务端直传 GitHub 兜底。
 
-        本方法只负责前两级：本机直传成功直接把发布结果写进 result；失败则把权重回传
-        Collaboration 服务端，并把 ``model_release.status`` 置为 ``server_received``，
-        由服务端继续尝试「服务端直传 → FRP 线路」。训练本身仍按 done 收尾。
+        本方法只负责回传权重，并把 ``model_release.status`` 置为 ``server_received``；
+        服务端随后更新同一任务的结果。训练本身仍按 done 收尾。
         """
         result = dict(progress.get("result") or {})
         metrics = progress.get("metrics") or {}
@@ -541,42 +685,15 @@ class RemoteWorker:
             "sha256": manifest["sha256"],
         }
 
-        # 第一级：训练端（本机）直传 GitHub Release
-        try:
-            self._post_status(job_id, {
-                "status": "running", "percent": 100.0,
-                "epoch": int(result.get("epochs") or epochs), "epochs": int(max(epochs, result.get("epochs") or epochs)),
-                "message": "训练完成，正在由训练端直传模型到 GitHub Release…",
-            })
-        except AuthError:
-            raise
-        except Exception:
-            pass
-        try:
-            published = publish_model_release(
-                package, manifest, gh_path=self._gh_executable(),
-                timeout=3600, token_file=self.github_token_file,
-            )
-            release = dict(base_release)
-            release.update(published)
-            release["route"] = "worker_direct"
-            release["worker_direct_error"] = ""
-            result["model_release"] = release
-            self._log(f"任务 {job_id} 模型已由训练端直传 GitHub Release：{published.get('release_url')}")
-            return result, metrics
-        except AuthError:
-            raise
-        except Exception as exc:
-            direct_error = clean_error(exc)
-            self._log(f"任务 {job_id} 训练端直传模型失败，将回传 Collaboration 服务端：{direct_error}")
-
-        # 第二级：回传 Collaboration 服务端（192.168.3.25），由服务端继续直传 / FRP
+        # 唯一上传目标：Collaboration 服务端（ChromeBook）。大文件优先经 FRP 到 Home 发布，
+        # FRP 失败时服务端再直传 GitHub；训练端不直接访问 GitHub 上传。
+        direct_error = ""
         try:
             try:
                 self._post_status(job_id, {
                     "status": "running", "percent": 100.0,
                     "epoch": int(result.get("epochs") or epochs), "epochs": int(max(epochs, result.get("epochs") or epochs)),
-                    "message": "训练端直传失败，正在把模型权重回传到 Collaboration 服务端…",
+                    "message": "训练完成，正在把模型权重回传到 Collaboration 服务端…",
                 })
             except AuthError:
                 raise
@@ -590,7 +707,7 @@ class RemoteWorker:
                 "worker_direct_error": direct_error,
             })
             result["model_release"] = release
-            self._log(f"任务 {job_id} 模型权重已回传 Collaboration 服务端，等待服务端发布")
+            self._log(f"任务 {job_id} 模型权重已回传 Collaboration 服务端，等待服务端按 FRP→直传顺序发布")
         except AuthError:
             raise
         except Exception as exc:
@@ -601,7 +718,7 @@ class RemoteWorker:
                 "route": "none",
                 "worker_direct_error": direct_error,
                 "server_upload_error": upload_error,
-                "error": "训练端直传失败，回传服务端也失败：" + upload_error,
+                "error": "模型权重回传 Collaboration 服务端失败：" + upload_error,
             })
             result["model_release"] = release
             self._log(f"任务 {job_id} 模型回传服务端失败：{upload_error}")
@@ -638,16 +755,24 @@ class RemoteWorker:
         if os.name == "nt":
             creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
-            proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                    env=env, creationflags=creationflags)
+            popen_kwargs = dict(stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = creationflags
+            else:
+                # POSIX：独立会话/进程组，取消时用 SIGKILL 清理整棵训练进程树
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             log_file.close()
             raise RemoteCallError(f"无法启动训练子进程：{exc}")
+        _attach_process_guard(proc)
+        self._set_active_proc(proc)
 
         prog_path = job_dir / "progress.json"
         last_report = 0.0
         last_signature = None
         last_heartbeat = time.monotonic()
+        last_cancel_check = time.monotonic()
         terminal_sent = False
         try:
             # 初始状态
@@ -657,6 +782,7 @@ class RemoteWorker:
                 terminate_process(proc)
                 if not resp.get("already_terminal"):
                     self._post_status(job_id, {"status": "cancelled", "message": "训练已取消"})
+                terminal_sent = True
                 return
             while True:
                 if self._stop.is_set():
@@ -664,8 +790,28 @@ class RemoteWorker:
                     self._post_status(job_id, {"status": "cancelled", "message": "节点服务正在停止"})
                     terminal_sent = True
                     return
-                time.sleep(0.3)
+                time.sleep(0.2)
                 now = time.monotonic()
+                # 取消轮询：独立于心跳，约 1 秒内感知管理端取消并强杀训练进程
+                if now - last_cancel_check >= self.cancel_check_interval:
+                    last_cancel_check = now
+                    try:
+                        cc = self._cancel_check(job_id)
+                    except AuthError:
+                        raise
+                    except Exception:
+                        cc = {}
+                    if cc.get("cancel_requested"):
+                        terminate_process(proc)
+                        self._post_status(job_id, {"status": "cancelled", "message": "已按请求取消训练"})
+                        self._log(f"任务 {job_id} 已取消")
+                        terminal_sent = True
+                        return
+                    if cc.get("already_terminal"):
+                        terminate_process(proc)
+                        self._log(f"任务 {job_id} 已在服务端结束，已强杀本地训练进程")
+                        terminal_sent = True
+                        return
                 progress = None
                 try:
                     raw = prog_path.read_text(encoding="utf-8")
@@ -703,6 +849,7 @@ class RemoteWorker:
                         return
                     if state == "error":
                         message = str(progress.get("message") or "训练失败")
+                        terminate_process(proc)
                         self._post_status(job_id, {"status": "error", "error": message[:600]})
                         self.jobs_error += 1
                         self.last_error = message
@@ -724,6 +871,7 @@ class RemoteWorker:
                         resp = self._post_status(job_id, payload)
                         if resp.get("already_terminal"):
                             terminate_process(proc)
+                            terminal_sent = True
                             return
                         if resp.get("cancel_requested"):
                             terminate_process(proc)
@@ -748,6 +896,8 @@ class RemoteWorker:
                         self.jobs_done += 1
                         terminal_sent = True
                         return
+                    # 异常退出或 progress=error：确保残留的子进程树被直接清理
+                    terminate_process(proc)
                     message = str(progress.get("message") or "") if state == "error" else ""
                     if not message:
                         tail = ""
@@ -767,16 +917,24 @@ class RemoteWorker:
                     terminal_sent = True
                     return
         finally:
+            self._set_active_proc(None)
             try:
                 log_file.close()
             except Exception:
                 pass
-            if not terminal_sent and proc.poll() is None:
-                terminate_process(proc)
+            if proc.poll() is None and terminal_sent:
+                # 训练器已经写出终态，给它极短的自然退出窗口，超时直接强杀
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            # 收尾：强杀残留的训练进程树（含主进程已退出后遗留的子进程）
+            terminate_process(proc)
 
     # ------------------------------------------------------------ 主循环
     def stop(self) -> None:
         self._stop.set()
+        self.kill_active_process()
 
     def run_forever(self) -> int:
         backoff = 1.0

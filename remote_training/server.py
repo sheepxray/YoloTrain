@@ -6,7 +6,7 @@
   - 本地健康检查 HTTP 服务（默认 127.0.0.1:7870）：GET /healthz 返回注册/连接/当前任务/计数。
 
 用法：
-    python -m remote_training.server --server https://relaydsh.sadcgame.top/collaboration \
+    python -m remote_training.server --server https://collab.sadcgame.top/collaboration \
         --pair-code XXXX-XXXX-XXXX --name "GPU-训练机-1" --work-dir remote_training/work
 加 --simulate 可在没有 GPU/数据集的情况下联调整条链路。
 """
