@@ -103,6 +103,7 @@
       <button id="trainBtn" class="primary">开始训练</button>
       <button id="stopBtn" disabled>停止</button>
       <button id="exportBtn" disabled>导出 ONNX</button>
+      <button id="remoteBtn" class="remote-entry" title="连接远程 GPU 训练服务（YOLO Collaboration），把训练任务下发到远程节点">☁ 连接远程训练</button>
     </div>
   </div>
   <div class="progress-wrap">
@@ -136,6 +137,58 @@
     </div>
   </details>
 </section>
+
+<!-- 远程训练弹窗 -->
+<div id="remoteModal" class="rm-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="rmTitle">
+  <div class="rm-dialog">
+    <div class="rm-head">
+      <div>
+        <div class="rm-title" id="rmTitle">☁ 远程训练 · GPU 训练端</div>
+        <div class="rm-sub" id="rmSub">把本机注册为 YOLO Collaboration 的远程 GPU 训练节点：出站长轮询领取管理端下发的任务并回传进度</div>
+      </div>
+      <button id="rmCloseBtn" class="rm-x" type="button" title="关闭">✕</button>
+    </div>
+    <div class="rm-body">
+      <div class="rm-status" id="rmStatus"><span class="rm-dot"></span><span id="rmStatusText">正在读取连接状态…</span></div>
+
+      <div class="rm-block" id="rmConnForm">
+        <div class="rm-block-title">连接设置</div>
+        <div class="rm-grid">
+          <label>服务器地址
+            <input id="rmServer" type="url" placeholder="https://106.14.205.112/collaboration" autocomplete="off" spellcheck="false">
+          </label>
+          <label>配对码
+            <input id="rmCode" type="text" placeholder="在 Collaboration 管理端「远程训练」页生成「训练节点」配对码" autocomplete="off" spellcheck="false">
+          </label>
+          <label>本机名称
+            <input id="rmName" type="text" maxlength="64" placeholder="如：4090 训练节点 / 本机 YOLO 训练端">
+          </label>
+        </div>
+        <div class="rm-actions">
+          <button id="rmConnectBtn" class="primary" type="button">连接</button>
+          <button id="rmDisconnectBtn" class="rm-btn-danger" type="button" hidden>断开连接</button>
+          <span class="rm-hint" id="rmConnHint">配对码一次性使用；连接成功后本机作为 GPU 训练节点，凭证只保存在本地 <code>data/remote_worker/worker_state.json</code>。</span>
+        </div>
+      </div>
+
+      <div id="rmConnected" hidden>
+        <div class="rm-block">
+          <div class="rm-block-title">节点状态</div>
+          <div id="rmNodeInfo" class="rm-detail"></div>
+          <div class="rm-actions">
+            <button id="rmExportDatasetBtn" type="button">导出训练数据集 ZIP</button>
+            <button id="rmRefreshBtn" type="button">刷新</button>
+            <span class="rm-hint">任务由 Collaboration 管理端「远程训练 → 下发训练任务」统一下发到此节点，本机自动领取并在 GPU 上训练。管理端可选「使用训练端本地已标注数据」，也可上传这里导出的数据集 ZIP。</span>
+          </div>
+        </div>
+        <div class="rm-block">
+          <div class="rm-block-title">本机最近任务 <span class="rm-hint" id="rmJobCount"></span></div>
+          <div id="rmJobList" class="rm-job-list"><div class="rm-empty">还没有远程训练任务</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 
 <script src="/static/app.js"></script>
 </body>

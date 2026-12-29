@@ -360,6 +360,181 @@ async function pollTrain() {
   try { const j = await (await fetch('/api/train/status')).json(); applyTrainStatus(j); } catch (e) {}
 }
 
+/* ---------- 远程训练（YoloTrain 作为 GPU 训练节点接入 Collaboration · 出站长轮询 · 进度回传） ---------- */
+const RM = { open: false, prefilled: false, status: null, busy: false };
+const RM_STATUS_LABEL = { queued: '排队中', dispatched: '待领取', starting: '准备中', running: '训练中', done: '已完成', error: '出错', cancelled: '已取消' };
+const RM_ACTIVE = ['queued', 'dispatched', 'starting', 'running'];
+function rmEl(id) { return document.getElementById(id); }
+function rmFmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(typeof iso === 'string' && iso.indexOf(' ') > 0 ? iso.replace(' ', 'T') : iso);
+  if (isNaN(d.getTime())) return String(iso);
+  const p = n => String(n).padStart(2, '0');
+  return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+async function rmFetch(path, opts) {
+  const r = await fetch(path, opts || {});
+  let j = {};
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
+function rmPrefill() {
+  if (RM.prefilled) return;
+  RM.prefilled = true;
+  try {
+    const saved = localStorage.getItem('yolo_remote_server');
+    if (saved && !rmEl('rmServer').value) rmEl('rmServer').value = saved;
+  } catch (e) {}
+  // 旧域名入口遇到备案拦截，统一迁移到阿里云 IP HTTPS 入口
+  if (rmEl('rmServer').value && rmEl('rmServer').value.indexOf('relaydsh.sadcgame.top') >= 0) {
+    rmEl('rmServer').value = 'https://106.14.205.112/collaboration';
+    try { localStorage.setItem('yolo_remote_server', rmEl('rmServer').value); } catch (e) {}
+  }
+  if (!rmEl('rmServer').value) rmEl('rmServer').value = 'https://106.14.205.112/collaboration';
+}
+function rmRenderStatus() {
+  const st = RM.status || {};
+  const box = rmEl('rmStatus'), txt = rmEl('rmStatusText');
+  box.classList.remove('ok', 'warn', 'bad');
+  const connected = !!st.connected;
+  if (connected) {
+    box.classList.add('ok');
+    let line = '已连接 · ' + (st.name || 'GPU 训练节点') + ' @ ' + st.server + ' · 节点 ' + (st.worker_id || '');
+    if (st.simulate) line += ' · 模拟训练模式';
+    const rj = st.running_job;
+    if (rj) line += ' · 正在训练 ' + rj.id + ' ' + Number(rj.percent || 0).toFixed(1) + '%';
+    else if (st.current_job) line += ' · 正在准备任务 ' + st.current_job;
+    else line += ' · 等待管理端下发任务';
+    txt.textContent = line;
+  } else {
+    box.classList.add('bad');
+    txt.textContent = '未连接远程训练服务' + (st.error ? '：' + st.error : '');
+  }
+  const server = rmEl('rmServer'), code = rmEl('rmCode'), name = rmEl('rmName');
+  if (st.server && !connected) { if (!server.value) server.value = st.server; if (!name.value) name.value = st.name || ''; }
+  server.disabled = connected; code.disabled = connected; name.disabled = connected;
+  rmEl('rmConnectBtn').hidden = connected;
+  rmEl('rmDisconnectBtn').hidden = !connected;
+  rmEl('rmConnHint').textContent = connected
+    ? '已连接。如需更换服务器或重新配对，请先断开连接；断开时服务端会立即吊销本机节点凭证。'
+    : '配对码一次性使用；连接成功后本机作为 GPU 训练节点，凭证只保存在本地 data/remote_worker/worker_state.json。';
+  rmEl('rmConnected').hidden = !connected;
+  rmEl('rmConnForm').classList.toggle('rm-locked', connected);
+}
+function rmRenderNodeInfo() {
+  const box = rmEl('rmNodeInfo');
+  if (!box) return;
+  const st = RM.status || {};
+  if (!st.connected) { box.innerHTML = ''; return; }
+  const rj = st.running_job;
+  const mode = st.simulate ? '模拟训练（联调模式，不加载 YOLO）' : '真实 GPU 训练（remote_trainer.py）';
+  const statusText = rj
+    ? '训练中 · ' + rmElStatusLabel(rj.status) + ' · ' + Number(rj.percent || 0).toFixed(1) + '% · epoch ' + (rj.epoch || 0) + ' / ' + (rj.epochs || '?')
+    : (st.current_job ? '正在准备任务 ' + esc(st.current_job) : '在线等待管理端下发任务');
+  let html = '<div><b>节点名称</b>：' + esc(st.name || '') + '　<b>节点 ID</b>：<code>' + esc(st.worker_id || '') + '</code></div>'
+    + '<div><b>服务器</b>：' + esc(st.server || '') + '</div>'
+    + '<div><b>运行模式</b>：' + esc(mode) + '</div>'
+    + '<div><b>当前状态</b>：' + (rj ? esc(statusText) : statusText) + '</div>';
+  if (rj) {
+    const pct = Math.max(0, Math.min(100, Number(rj.percent) || 0));
+    html += '<div class="rm-job-bar" style="margin-top:8px"><i style="width:' + pct + '%"></i></div>'
+      + (rj.message ? '<div class="rm-job-msg">' + esc(rj.message) + '</div>' : '');
+    if (rj.metrics && typeof fmtMetrics === 'function') {
+      const line = fmtMetrics(rj.metrics);
+      if (line) html += '<div><b>最新指标</b>：' + esc(line) + '</div>';
+    }
+  }
+  if (st.last_error) html += '<div style="color:#ffb3b3"><b>运行提示</b>：' + esc(st.last_error) + '</div>';
+  if (st.connected && st.thread_alive === false) html += '<div style="color:#ffd28a">后台轮询线程尚未就绪或已退出，请刷新状态或重新连接。</div>';
+  box.innerHTML = html;
+}
+function rmElStatusLabel(status) { return RM_STATUS_LABEL[status] || status || ''; }
+function rmRenderJobs() {
+  const list = rmEl('rmJobList');
+  if (!list) return;
+  const st = RM.status || {};
+  const jobs = st.jobs || [];
+  rmEl('rmJobCount').textContent = jobs.length ? '（最近 ' + jobs.length + ' 条）' : '';
+  if (!jobs.length) { list.innerHTML = '<div class="rm-empty">还没有远程训练任务。请到 Collaboration 管理端「远程训练 → 下发训练任务」下发。</div>'; return; }
+  list.innerHTML = jobs.map(j => {
+    const pct = Math.max(0, Math.min(100, Number(j.percent != null ? j.percent : j.progress) || 0));
+    const status = j.status || 'running';
+    const label = rmElStatusLabel(status);
+    const active = RM_ACTIVE.includes(status);
+    const running = st.current_job && st.current_job === j.id;
+    return '<div class="rm-job' + (running ? ' sel' : '') + '">'
+      + '<div class="rm-job-top"><span class="rm-job-id">' + esc(j.id) + '</span>'
+      + '<span class="rm-badge b-' + esc(status) + '">' + esc(label) + '</span>'
+      + (running ? '<span class="rm-hint">正在本机执行</span>' : '') + '</div>'
+      + '<div class="rm-job-bar"><i style="width:' + pct + '%"></i></div>'
+      + '<div class="rm-job-meta"><span>' + pct.toFixed(1) + '%</span><span>epoch ' + (j.epoch || 0) + ' / ' + (j.epochs || '?') + '</span>'
+      + (j.updated_at ? '<span>更新 ' + esc(rmFmtTime(j.updated_at)) + '</span>' : '') + '</div>'
+      + (j.message ? '<div class="rm-job-msg">' + esc(j.message) + '</div>' : '')
+      + (j.error ? '<div class="rm-job-msg" style="color:#ffb3b3">' + esc(j.error) + '</div>' : '')
+      + (j.done && j.result ? '<div class="rm-job-msg">权重：' + esc((j.result.best_weights || j.result.weights || j.result.last_weights || j.result.save_dir || '')) + '</div>' : '')
+      + '</div>';
+  }).join('');
+}
+function rmRenderAll() { rmRenderStatus(); rmRenderNodeInfo(); rmRenderJobs(); }
+async function rmRefreshStatus() {
+  if (RM.busy) return;
+  try {
+    const r = await fetch('/api/remote/status');
+    const st = await r.json();
+    RM.status = st;
+  } catch (err) {
+    RM.status = { connected: false, error: err.message || String(err), jobs: [] };
+  }
+  rmRenderAll();
+}
+function rmOpenModal() {
+  RM.open = true;
+  rmEl('remoteModal').classList.remove('hidden');
+  rmPrefill();
+  rmRenderAll();
+  rmRefreshStatus();
+}
+function rmCloseModal() {
+  RM.open = false;
+  rmEl('remoteModal').classList.add('hidden');
+}
+async function rmConnect() {
+  const server = rmEl('rmServer').value.trim();
+  const code = rmEl('rmCode').value.trim();
+  const name = rmEl('rmName').value.trim();
+  if (!server) { toast('请填写 Collaboration 服务器地址'); return; }
+  if (!code) { toast('请填写在 Collaboration 管理端生成的「训练节点」配对码'); return; }
+  const btn = rmEl('rmConnectBtn');
+  btn.disabled = true; btn.textContent = '连接中…';
+  RM.busy = true;
+  try {
+    const st = await rmFetch('/api/remote/connect', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ server: server, code: code, name: name })
+    });
+    RM.status = st;
+    rmEl('rmCode').value = '';
+    try { localStorage.setItem('yolo_remote_server', server); } catch (e) {}
+    toast('已连接并注册为远程 GPU 训练节点：' + (st.name || '') + '（' + (st.worker_id || '') + '）', 5000);
+    rmRenderAll();
+  } catch (err) {
+    toast('连接失败：' + (err.message || err), 6000);
+  }
+  RM.busy = false;
+  btn.disabled = false; btn.textContent = '连接';
+}
+async function rmDisconnect() {
+  if (!confirm('确定断开与远程训练服务的连接吗？断开后服务端会吊销本机节点凭证，需要新的配对码才能重新连接。')) return;
+  rmDisconnect.busy = true;
+  try {
+    const j = await rmFetch('/api/remote/disconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    RM.status = j.status || { connected: false, jobs: [] };
+    toast(j.revoked ? '已断开连接并吊销本机节点凭证' : (j.was_connected ? '已断开并清除本地凭证' + (j.revoke_error ? '（服务端吊销未确认：' + j.revoke_error + '）' : '') : '当前未连接'));
+  } catch (err) { toast('断开失败：' + (err.message || err), 5000); }
+  rmRenderAll();
+}
+function pollRemote() { if (RM.open) rmRefreshStatus(); }
+
 /* ---------- init & events ---------- */
 window.addEventListener('resize', () => { if (imgReady) { layoutCanvas(); render(); } });
 document.addEventListener('keydown', e => {
@@ -452,6 +627,16 @@ function bind() {
     b.textContent = '导出 ONNX'; b.disabled = false;
   };
 
+  /* ---- ☁ 远程训练 ---- */
+  $('#remoteBtn').onclick = rmOpenModal;
+  $('#rmCloseBtn').onclick = rmCloseModal;
+  $('#remoteModal').addEventListener('click', e => { if (e.target === $('#remoteModal')) rmCloseModal(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && RM.open) rmCloseModal(); });
+  $('#rmConnectBtn').onclick = rmConnect;
+  $('#rmDisconnectBtn').onclick = rmDisconnect;
+  $('#rmRefreshBtn').onclick = () => rmRefreshStatus();
+  $('#rmExportDatasetBtn').onclick = () => { window.location = '/api/remote/dataset.zip'; };
+
   /* ---- 🧹 清空全部照片和标注 ---- */
   $('#clearAllBtn').onclick = async () => {
     const n = S.images.length;
@@ -509,6 +694,7 @@ async function init() {
     }
   } catch (e) { toast('初始化失败: ' + e); }
   setInterval(pollTrain, 1200);
+  setInterval(pollRemote, 3000);
   pollTrain();
 }
 init();

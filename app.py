@@ -15,7 +15,11 @@ from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory, render_template, send_file
 
 BASE = Path(__file__).resolve().parent
-DATA = BASE / "data"
+if str(BASE) not in sys.path:
+    sys.path.insert(0, str(BASE))
+from remote_bridge import RemoteBridge, RemoteBridgeError
+
+DATA = Path(os.environ.get("YOLO_WEB_DATA") or (BASE / "data")).expanduser().resolve()
 UPLOADS = DATA / "uploads"
 LABELS = DATA / "labels"
 RUNS = DATA / "runs"
@@ -30,6 +34,8 @@ ALLOWED = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 app = Flask(__name__, static_folder=str(BASE / "static"), template_folder=str(BASE / "templates"))
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024 * 1024   # 1GB 上限（一次上传很多图）
+
+_dataset_lock = threading.Lock()
 
 # 标注-only 模式（给云端协作打标用；不做训练/导出）
 ANNOTATE_ONLY = os.environ.get("YOLO_ANNOTATE_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
@@ -204,9 +210,11 @@ def get_train_status():
 # ============================================================
 #  构建训练数据集 (train/val 随机切分) + data.yaml
 # ============================================================
-def build_dataset(val_ratio=0.15, seed=42):
+def build_dataset(val_ratio=0.15, seed=42, dest=None):
     cfg = load_cfg()
     classes = cfg["classes"]
+    out_dir = Path(dest) if dest is not None else DATASET
+    out_dir.mkdir(parents=True, exist_ok=True)
     items = []
     for f in sorted(UPLOADS.iterdir(), key=lambda p: p.name):
         if f.is_file() and f.suffix.lower() in ALLOWED and label_path(f.name).exists():
@@ -221,20 +229,31 @@ def build_dataset(val_ratio=0.15, seed=42):
     val, train = items[:n_val], items[n_val:]
 
     for sub in ("images", "labels"):
-        shutil.rmtree(DATASET / sub, ignore_errors=True)
+        shutil.rmtree(out_dir / sub, ignore_errors=True)
     for split, arr in (("train", train), ("val", val)):
-        (DATASET / "images" / split).mkdir(parents=True, exist_ok=True)
-        (DATASET / "labels" / split).mkdir(parents=True, exist_ok=True)
+        (out_dir / "images" / split).mkdir(parents=True, exist_ok=True)
+        (out_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
         for f in arr:
-            shutil.copy2(f, DATASET / "images" / split / f.name)
-            shutil.copy2(label_path(f.name), DATASET / "labels" / split / (f.stem + ".txt"))
+            shutil.copy2(f, out_dir / "images" / split / f.name)
+            shutil.copy2(label_path(f.name), out_dir / "labels" / split / (f.stem + ".txt"))
 
-    lines = [f"path: {DATASET.as_posix()}", "train: images/train", "val: images/val", "names:"]
+    lines = [f"path: {out_dir.as_posix()}", "train: images/train", "val: images/val", "names:"]
     for i, c in enumerate(classes):
         cc = str(c).replace("'", "''")
         lines.append(f"  {i}: '{cc}'")
-    (DATASET / "data.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out_dir / "data.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"ok": True, "train": len(train), "val": len(val), "names": classes}
+
+
+# 远程训练桥：YoloTrain 作为远程 GPU 训练节点（worker）通过出站长轮询接入 Collaboration。
+# 凭证仅保存在本机 data/remote_worker/worker_state.json（权限 0600）。
+REMOTE_BRIDGE = RemoteBridge(
+    DATA / "remote_worker",
+    dataset_builder=build_dataset,
+    build_lock=_dataset_lock,
+    simulate=os.environ.get("YOLO_REMOTE_SIMULATE", "").strip().lower() in ("1", "true", "yes", "on"),
+    sim_seconds=float(os.environ.get("YOLO_REMOTE_SIM_SECONDS", "6") or "6"),
+)
 
 
 # ============================================================
@@ -736,6 +755,74 @@ def api_import_zip():
     return jsonify({"ok": True, "images": added_img, "labels": added_lbl,
                     "new_classes": new_classes, "classes": classes,
                     "old_classes": old_classes, "images_state": list_images()})
+
+
+# ============================================================
+#  远程训练：YoloTrain 作为 GPU 训练节点（worker）接入 Collaboration
+#  由 Collaboration 管理端「远程训练」页下发任务，本机出站长轮询领取并回传进度
+# ============================================================
+
+
+def _zip_dataset_bytes():
+    """把 build_dataset() 生成的 DATASET 目录（data.yaml + images/ + labels/）打包为 zip。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(DATASET.rglob("*")):
+            if p.is_file():
+                zf.write(p, p.relative_to(DATASET).as_posix())
+    return buf.getvalue()
+
+
+@app.route("/api/remote/status")
+def api_remote_status():
+    """当前 YoloTrain 训练节点与 Collaboration 的连接状态（节点信息、当前任务进度、最近任务）。"""
+    if ANNOTATE_ONLY:
+        return jsonify({"connected": False, "server": "", "name": "", "worker_id": "", "jobs": [],
+                        "running_job": None, "server_ok": False, "error": "这是标注模式服务器，不提供训练"})
+    return jsonify(REMOTE_BRIDGE.status())
+
+
+@app.route("/api/remote/connect", methods=["POST"])
+def api_remote_connect():
+    """用 Collaboration 管理端「远程训练」页生成的「训练节点」一次性配对码注册本机为 GPU 训练端。"""
+    if ANNOTATE_ONLY:
+        return jsonify({"error": "这是标注模式服务器，不提供训练"}), 403
+    j = request.get_json(force=True, silent=True) or {}
+    try:
+        st = REMOTE_BRIDGE.connect(str(j.get("server", "")), str(j.get("code", "")), str(j.get("name", "")))
+    except RemoteBridgeError as exc:
+        return jsonify({"error": exc.message}), exc.status
+    return jsonify({"ok": True, **st})
+
+
+@app.route("/api/remote/disconnect", methods=["POST"])
+def api_remote_disconnect():
+    """断开连接：吊销训练节点凭证、停止长轮询并删除本地保存的 token。"""
+    result = REMOTE_BRIDGE.disconnect()
+    return jsonify({**result, "status": REMOTE_BRIDGE.status()})
+
+
+@app.route("/api/remote/dataset.zip")
+def api_remote_dataset_zip():
+    """把当前「已标注」图片按 train/val 切分后导出为可用于 Collaboration 管理端下发的数据集 zip。"""
+    if ANNOTATE_ONLY:
+        return jsonify({"error": "这是标注模式服务器，不提供训练"}), 403
+    try:
+        val_ratio = float(request.args.get("val_ratio", 0.15))
+    except Exception:
+        val_ratio = 0.15
+    val_ratio = max(0.05, min(0.5, val_ratio))
+    with _dataset_lock:
+        res = build_dataset(val_ratio=val_ratio)
+        if "error" in res:
+            return jsonify(res), 400
+        zip_bytes = _zip_dataset_bytes()
+    dataset_name = "yolotrain_dataset_" + time.strftime("%Y%m%d_%H%M%S") + ".zip"
+    resp = send_file(io.BytesIO(zip_bytes), mimetype="application/zip", as_attachment=True, download_name=dataset_name)
+    resp.headers["X-Dataset-Train"] = str(res["train"])
+    resp.headers["X-Dataset-Val"] = str(res["val"])
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 if __name__ == "__main__":

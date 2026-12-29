@@ -57,3 +57,11 @@
 - 左栏 **🧹 清空全部照片和标注**：两次确认后删除全部照片 + 标注（回到空状态，`/api/clear`；训练进行中会被拒绝）。
 
 - 训练面板**默认模型已改为 `yolo26n.pt`**（也可手动改回 `yolo11n.pt`）；类别数 ≤50 均支持。
+
+## 作为 GPU 训练端连接远程训练（YOLO Collaboration）
+
+- YoloTrain 本身作为 **GPU 训练端 / worker 节点**：点击右上角 **「☁ 连接远程训练」**，填 Collaboration 服务端地址、管理员在管理端「远程训练 → 安全配对」生成的「远程训练节点（GPU 训练服务）」一次性配对码、本机名称。
+- 连接由 `remote_bridge.py` 的 `YoloTrainWorker` 出站长轮询完成：注册 `capabilities.local_dataset = true`，本地凭证保存于 `data/remote_worker/worker_state.json`（断开时清除）。
+- 训练任务由管理员在 Collaboration 管理端「远程训练」页下发：本地标注数据集任务只派给具备 `local_dataset` 能力的 YoloTrain 训练端（按任务参数自动打包切分已标注数据），上传 ZIP 任务可派给任意在线训练节点；进度/指标由本机训练线程回传。
+- 弹窗不提供任务下发表单，仅显示节点身份/在线状态并提供「导出本机标注数据集 ZIP」。
+- 无 GPU 联调可设置环境变量 `YOLO_REMOTE_SIMULATE=1`、`YOLO_REMOTE_SIM_SECONDS=1`。完整架构、接口与测试见 [`../remote_training/README.md`](../remote_training/README.md)。

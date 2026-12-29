@@ -1,7 +1,11 @@
-﻿param([int]$Port = 7860, [switch]$NoBrowser)
+param([int]$Port = 7860, [switch]$NoBrowser)
 # YOLO11n 标注训练站 — 后台启动 Flask 服务器（隐藏窗口），写 PID 文件，等待端口就绪
 $root = Split-Path -Parent $PSScriptRoot
 $py   = Join-Path $root '.venv\Scripts\python.exe'
+if (-not (Test-Path $py)) {
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { $py = $cmd.Source }
+}
 $runDir = Join-Path $root 'run'
 $logDir = Join-Path $root 'data\logs'
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
