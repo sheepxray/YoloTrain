@@ -64,4 +64,4 @@
 - 连接由 `remote_bridge.py` 的 `YoloTrainWorker` 出站长轮询完成：注册 `capabilities.local_dataset = true`，本地凭证保存于 `data/remote_worker/worker_state.json`（断开时清除）。
 - 训练任务由管理员在 Collaboration 管理端「远程训练」页下发：本地标注数据集任务只派给具备 `local_dataset` 能力的 YoloTrain 训练端（按任务参数自动打包切分已标注数据），上传 ZIP 任务可派给任意在线训练节点；进度/指标由本机训练线程回传。
 - 弹窗不提供任务下发表单，仅显示节点身份/在线状态并提供「导出本机标注数据集 ZIP」。
-- 无 GPU 联调可设置环境变量 `YOLO_REMOTE_SIMULATE=1`、`YOLO_REMOTE_SIM_SECONDS=1`。完整架构、接口与测试见 [`../remote_training/README.md`](../remote_training/README.md)。
+- 无 GPU 联调可设置环境变量 `YOLO_REMOTE_SIMULATE=1`、`YOLO_REMOTE_SIM_SECONDS=1`。训练端资源采样（CPU / 内存 / GPU 显存）由 `remote_training/resources.py` 随心跳上报；完整架构、接口与测试见 [`remote_training/README.md`](remote_training/README.md)。

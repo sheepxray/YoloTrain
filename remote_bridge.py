@@ -25,9 +25,13 @@ import time
 import urllib.error
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+BASE = Path(__file__).resolve().parent
+ROOT = BASE.parent
+# 优先使用仓库内自带的 remote_training/ 包；同时保留旧布局（与 YoloTrain 同级）兼容。
+for _path in (ROOT, BASE):
+    if str(_path) in sys.path:
+        sys.path.remove(str(_path))
+    sys.path.insert(0, str(_path))
 
 try:
     from remote_training.worker import (  # type: ignore
@@ -40,7 +44,7 @@ try:
 except Exception as exc:  # pragma: no cover - 部署缺文件时给出可读提示
     raise ImportError(
         "YoloTrain 远程训练需要仓库内的 remote_training 模块（remote_training/worker.py 与 remote_trainer.py），"
-        "请确认 YoloTrain 与 remote_training 位于同一目录下：" + str(exc)
+        "请确认 YoloTrain 仓库内存在 remote_training 目录（或与 YoloTrain 位于同一目录下）：" + str(exc)
     )
 
 VERSION = "2.0.0"
