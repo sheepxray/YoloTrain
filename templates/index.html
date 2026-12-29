@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>YOLO 标注训练站</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/style.css">
+<script>window.ANNOTATE_ONLY = {{ 'true' if annotate_only else 'false' }};</script>
+</head>
+<body>
+<div id="toast"></div>
+
+<header>
+  <div class="brand">◆ YOLO 标注训练站</div>
+  <div class="chips">
+    <span id="gpuChip" class="chip">GPU …</span>
+    <span id="statChip" class="chip">已标注 0 / 0</span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- LEFT: 图片列表 -->
+  <aside class="panel left">
+    <div class="panel-title">图片</div>
+    <label class="upload-box" id="dropZone">
+      <input type="file" id="fileInput" accept="image/*" multiple hidden>
+      <span>📁 点击或拖拽图片到这里上传<br><small>支持 jpg / png / bmp / webp</small></span>
+    </label>
+    <div class="filters">
+      <button data-filter="all" class="active">全部</button>
+      <button data-filter="unlabeled">未标注</button>
+      <button data-filter="labeled">已标注</button>
+    </div>
+    <div class="row" style="margin-bottom:6px">
+      <button id="exportZipBtn" title="把全部图片+标注打包下载成 zip">📦 导出标注包</button>
+      <button id="importZipBtn" title="导入别人发来的标注包 zip（images+labels）">📥 导入标注包</button>
+      <input type="file" id="importZipInput" accept=".zip" hidden>
+    </div>
+    <div class="row" style="margin-bottom:6px">
+      <button id="clearAllBtn" class="danger" title="删除全部已上传照片和所有标注（不可恢复）">🧹 清空全部照片和标注</button>
+    </div>
+    <div class="row" style="margin-bottom:6px">
+      <button id="exportCalibBtn" title="从已标注照片里按类均匀挑一批（默认60张、最多100张、≤100MB）打包成量化校准集 zip，给 MaixHub 网页转换用">🎯 导出量化校准集 zip（覆盖所有类别）</button>
+    </div>
+    <div class="row" style="margin-bottom:6px">
+      <input id="searchInput" placeholder="🔍 搜索文件名（如 img_01）" title="按文件名筛选">
+    </div>
+    <div id="imgList" class="img-list"></div>
+    <div class="pager">
+      <button id="pgPrev" title="上一页">« 上一页</button>
+      <span id="pgInfo" class="muted small">-</span>
+      <button id="pgNext" title="下一页">下一页 »</button>
+    </div>
+  </aside>
+
+  <!-- CENTER: 画布 -->
+  <section class="panel center">
+    <div class="toolbar">
+      <button id="prevBtn">← 上一张</button>
+      <button id="nextBtn">下一张 →</button>
+      <span id="curName" class="cur-name">（未选择图片）</span>
+      <span class="spacer"></span>
+      <span id="saveState" class="save-state">已保存</span>
+      <button id="saveBtn" class="primary">保存标注</button>
+    </div>
+    <div class="classbar" id="classBar"></div>
+    <div id="canvasWrap" class="canvas-wrap">
+      <canvas id="canvas" width="640" height="480"></canvas>
+      <div id="emptyHint" class="empty-hint">先在左侧上传图片，然后点选一张开始标注</div>
+    </div>
+    <div class="hint">拖拽画框 · 点击选中 · 拖框体移动 · 拖右下角方块缩放 · Delete 删除 · 数字键 1~9 切换画框类别 · Ctrl+S 保存</div>
+  </section>
+
+  <!-- RIGHT: 类别 + 本图框列表 -->
+  <aside class="panel right">
+    <div class="panel-title">类别（顺序 = class_id）</div>
+    <div id="classList" class="class-list"></div>
+    <div class="row">
+      <input id="newClassInput" placeholder="新类别名，如 red_piece">
+      <button id="addClassBtn">添加</button>
+    </div>
+    <div class="panel-title" style="margin-top:14px">本图标注 <span id="boxCount"></span></div>
+    <div id="boxList" class="box-list"></div>
+    <div class="row">
+      <button id="clearBoxesBtn">清空本图框</button>
+      <button id="emptyLabelBtn" title="保存一个空标注（当作负样本/背景图）">确认无目标</button>
+    </div>
+    <div class="hint" style="text-align:left">清空后记得点「保存标注」。<br>「确认无目标」会写一个空 txt，把这张图当作背景负样本。</div>
+  </aside>
+</main>
+
+<!-- TRAIN -->
+<section class="train-panel">
+  <div class="train-head">
+    <span class="panel-title">训练（后台运行 · 本机 CUDA）</span>
+    <div class="train-form">
+      <label title="训练轮数：整个训练集被模型看多少遍。100 = 每张训练图看 100 次；太少学不会，太多浪费时间/过拟合">epochs <input id="trEpochs" type="number" value="100" min="1" max="5000"></label>
+      <label title="输入分辨率：图片缩放成 imgsz×imgsz 再喂给模型。越大越能看清小目标但越慢越吃显存；导出 ONNX 沿用同一个值">imgsz <input id="trImgsz" type="number" value="640" step="32" min="160" max="1536"></label>
+      <label title="批大小：一次同时喂几张图再更新一次权重。越大越稳越吃显存；8GB 显存 640 用 16 合适，报 CUDA out of memory 就改 8 或 4">batch <input id="trBatch" type="number" value="16" min="1" max="256"></label>
+      <label title="用哪块 GPU：0 = 第一张 CUDA 显卡（你的 RTX 5070）；cpu = 用 CPU（很慢）">device <input id="trDevice" value="0" size="4" title="0 = 第一张 CUDA 显卡；cpu = CPU 训练"></label>
+      <label title="验证集比例：每次开始训练时从「已标注」图片里随机抽出这部分（0.15=15%）只用来验证、不参与训练；用它算指标并挑 best.pt">val比例 <input id="trVal" type="number" value="0.15" step="0.05" min="0.05" max="0.5" style="width:60px"></label>
+      <label title="预训练权重（起点模型）：默认 yolo26n.pt；也可改 yolo11n.pt 等。训练结果存到 data/runs/<时间>/weights/best.pt">模型 <input id="trModel" value="yolo26n.pt" style="width:90px" title="默认 yolo26n.pt；也可改 yolo11n.pt 等"></label>
+      <button id="trainBtn" class="primary">开始训练</button>
+      <button id="stopBtn" disabled>停止</button>
+      <button id="exportBtn" disabled>导出 ONNX</button>
+    </div>
+  </div>
+  <div class="progress-wrap">
+    <div class="bar"><div id="barFill" class="bar-fill"></div></div>
+    <span id="barText">空闲</span>
+  </div>
+  <div id="metricsLine" class="metrics-line" title="precision 精确率（预测的框有多少是真的）· recall 召回率（真实目标里检出多少）· mAP50（IoU≥0.5 算对时的平均精度）· mAP50-95（IoU 0.5~0.95 分档平均，更严）· best = 验证最好的权重路径"></div>
+  <pre id="trainLog" class="train-log"></pre>
+
+  <details class="train-help">
+    <summary>❓ 训练参数 / 指标是什么意思？（点开看）</summary>
+    <div class="help-grid">
+      <div><b>epochs</b>（训练轮数）：整个训练集被模型看多少遍。100 = 每张训练图看 100 次；太少学不会，太多浪费时间（可能过拟合）。</div>
+      <div><b>imgsz</b>（输入分辨率）：图片会缩放成 imgsz×imgsz 再喂给模型。640 是默认；越大越能看清小目标但越慢、越吃显存；导出 ONNX 时沿用同一个值。</div>
+      <div><b>batch</b>（批大小）：一次同时喂几张图、更新一次权重。越大梯度越稳但越吃显存；8GB 显存 640 用 16 合适，报 CUDA out of memory 就改 8 或 4。</div>
+      <div><b>device</b>（用哪张卡）：0 = 第一张 CUDA 显卡（你的 RTX 5070）；cpu = 用 CPU 训练（很慢）。</div>
+      <div><b>val比例</b>（验证集比例）：每次开始训练时从「已标注」图片里随机抽出这一部分（0.15 = 15%）只用来验证、不参与训练 —— 指标在它上面算，best.pt 也按它挑。</div>
+      <div><b>模型</b>（预训练权重）：起点模型，默认 yolo26n.pt；也可改成 yolo11n.pt 等。训练输出在 data/runs/&lt;时间&gt;/weights/（best.pt / last.pt）。</div>
+    </div>
+    <div class="help-section">
+      <b>进度条旁边的字</b>：<code>epoch 12 / 100 · 12.0% · 已用 45s</code> = 正在第 12 轮（共 100 轮）、总进度 12%、已训练 45 秒。
+    </div>
+    <div class="help-section">
+      <b>指标行（每个 epoch 结束在验证集上算一次）</b>：<br>
+      · <b>precision</b> 精确率 —— 模型预测出来的框里有多少是真的（越高 → 误检越少）<br>
+      · <b>recall</b> 召回率 —— 真实目标里被检出多少（越高 → 漏检越少）<br>
+      · <b>mAP50</b> —— 预测框与真值重合度 IoU≥0.5 就算定位正确时的平均精度（综合指标，越接近 1 越好）<br>
+      · <b>mAP50-95</b> —— IoU 从 0.5 到 0.95 分档平均，更严格、更接近实际定位质量<br>
+      · <b>best</b> —— 验证集上表现最好那一轮的权重（best.pt）路径<br>
+      <span class="muted">⚠️ 指标只在 val 那一小部分上算、数据少时波动大；val 里没出现的类不会被检验到（比如之前 val 全是红棋，白棋就没被验证到）。</span>
+    </div>
+  </details>
+</section>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

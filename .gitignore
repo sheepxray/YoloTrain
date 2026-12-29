@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime data and outputs
+data/
+run/
+runs/
+torchinductor_*/
+
+# Local caches / logs / build artifacts
+Ultralytics/
+wheels/
+*.log
+*.whl
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
