@@ -27,7 +27,7 @@
 - `yolo_collab/static/app.js` + `templates/index.html` + `static/style.css`：管理端独立「远程训练」页面（安全配对、节点、任务下发表单、任务列表与详情、训练端资源监控窗口）。
 - `YoloTrain/remote_bridge.py`：YoloTrain 内的纯标准库训练节点客户端（`YoloTrainWorker`）。连接后台工作线程长轮询领任务；本地凭证存于 `data/remote_worker/worker_state.json`（权限 600）。注册能力 `capabilities.local_dataset=true`，可被管理端选中派发**本机已标注数据集**任务（训练端按任务参数自动打包 / 切分 train-val）。
 - `remote_training/server.py`：通用训练节点常驻服务，默认仅监听 `127.0.0.1:7870`，`/healthz` 本地健康检查；注册能力不含 `local_dataset`，接收管理端上传的数据集 ZIP 任务。
-- `remote_training/worker.py`：任务执行器（下载并校验数据集 ZIP → 安全解压 → 重写 `data.yaml` → 拉起训练子进程 → 解析 `progress.json` 回传进度/指标 → 心跳中响应取消）；心跳时通过 `resources.py` 附带训练端 CPU / 内存 / GPU 显存采样快照。
+- `remote_training/worker.py`：任务执行器（下载并校验数据集 ZIP → 安全解压 → 重写已有 `data.yaml`；若上传的是标注站直接导出的 `images/ + labels/ + classes.json/classes.txt` 标注包，则按 `val_ratio` 自动切分训练集/验证集并生成 `data.yaml` → 拉起训练子进程 → 解析 `progress.json` 回传进度/指标 → 心跳中响应取消）；心跳时通过 `resources.py` 附带训练端 CPU / 内存 / GPU 显存采样快照。
 - `remote_training/resources.py`：训练端资源采样器（优先 psutil 与 nvidia-smi，回退标准库 / torch.cuda），返回 CPU 占用率、内存用量与每张 GPU 的显存用量/利用率。
 - `remote_training/remote_trainer.py`：训练子进程。真实模式调用 Ultralytics YOLO 并将每个 epoch 的指标写入 `progress.json`；`--simulate` 模式不加载 torch/ultralytics（用于无 GPU 环境的联调与验收）。
 

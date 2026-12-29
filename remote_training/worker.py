@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -267,6 +268,119 @@ def rewrite_data_yaml(dataset_dir: Path) -> Path:
         text = line + "\n" + text
     yaml_path.write_text(text, encoding="utf-8")
     return yaml_path
+
+
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def _read_yolo_class_names(dataset_dir: Path, label_files: list[Path]) -> list[str]:
+    classes: list[str] = []
+    json_path = dataset_dir / "classes.json"
+    if json_path.is_file():
+        try:
+            payload = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            raise RemoteCallError(f"classes.json 解析失败：{exc}")
+        raw = payload.get("classes") if isinstance(payload, dict) else payload
+        if isinstance(raw, list):
+            classes = [str(item).strip() for item in raw]
+    if not classes:
+        txt_path = dataset_dir / "classes.txt"
+        if txt_path.is_file():
+            try:
+                lines = txt_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            except OSError as exc:
+                raise RemoteCallError(f"classes.txt 读取失败：{exc}")
+            classes = [line.strip() for line in lines if line.strip()]
+    max_id = -1
+    for label_file in label_files:
+        try:
+            text = label_file.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            raise RemoteCallError(f"标签文件读取失败：{label_file.name}：{exc}")
+        for line in text.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            try:
+                class_id = int(float(parts[0]))
+            except ValueError:
+                continue
+            if class_id >= 0:
+                max_id = max(max_id, class_id)
+    if classes:
+        classes = [name or f"class_{index}" for index, name in enumerate(classes)]
+        if max_id >= len(classes):
+            raise RemoteCallError(f"标签类别 id {max_id} 超出 classes 定义（共 {len(classes)} 类）")
+    elif max_id >= 0:
+        classes = [f"class_{index}" for index in range(max_id + 1)]
+    else:
+        raise RemoteCallError("数据集标签为空，无法生成 data.yaml")
+    return classes
+
+
+def _write_dataset_yaml(dataset_dir: Path, classes: list[str]) -> Path:
+    yaml_path = dataset_dir / "data.yaml"
+    lines = [
+        "path: " + dataset_dir.resolve().as_posix(),
+        "train: images/train",
+        "val: images/val",
+        "names:",
+    ]
+    for index, name in enumerate(classes):
+        lines.append(f"  {index}: " + "'" + str(name).replace("'", "''") + "'")
+    yaml_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return yaml_path
+
+
+def synthesize_data_yaml(dataset_dir: Path, val_ratio: float = 0.15, seed: int = 42) -> Path:
+    """标注站导出的包只有 images/ + labels/ 时，自动切分并生成 data.yaml。"""
+    images_dir = dataset_dir / "images"
+    labels_dir = dataset_dir / "labels"
+    if not images_dir.is_dir() or not labels_dir.is_dir():
+        raise RemoteCallError("数据集缺少 data.yaml，且缺少 images/ 或 labels/ 目录")
+    train_images = images_dir / "train"
+    val_images = images_dir / "val"
+    split_layout = (
+        train_images.is_dir()
+        and val_images.is_dir()
+        and any(p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES for p in train_images.iterdir())
+        and any(p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES for p in val_images.iterdir())
+    )
+    label_files = sorted(p for p in labels_dir.rglob("*.txt") if p.is_file())
+    classes = _read_yolo_class_names(dataset_dir, label_files)
+    if split_layout:
+        return _write_dataset_yaml(dataset_dir, classes)
+    flat_images = sorted(
+        p for p in images_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+    )
+    pairs = []
+    for image in flat_images:
+        label = labels_dir / (image.stem + ".txt")
+        if label.is_file():
+            pairs.append((image, label))
+    if len(pairs) < 2:
+        raise RemoteCallError("数据集至少需要 2 张带标签的图片，才能自动切分训练集/验证集")
+    random.Random(seed).shuffle(pairs)
+    ratio = min(0.5, max(0.05, float(val_ratio or 0.15)))
+    n_val = max(1, int(round(len(pairs) * ratio)))
+    n_val = min(n_val, len(pairs) - 1)
+    for split, items in (("val", pairs[:n_val]), ("train", pairs[n_val:])):
+        image_out = images_dir / split
+        label_out = labels_dir / split
+        image_out.mkdir(parents=True, exist_ok=True)
+        label_out.mkdir(parents=True, exist_ok=True)
+        for image, label in items:
+            shutil.move(str(image), str(image_out / image.name))
+            shutil.move(str(label), str(label_out / label.name))
+    return _write_dataset_yaml(dataset_dir, classes)
+
+
+def prepare_data_yaml(dataset_dir: Path, val_ratio: float = 0.15) -> Path:
+    if (dataset_dir / "data.yaml").is_file():
+        return rewrite_data_yaml(dataset_dir)
+    return synthesize_data_yaml(dataset_dir, val_ratio=val_ratio)
 
 
 def sha256_file(path: Path) -> str:
@@ -588,7 +702,7 @@ class RemoteWorker:
             self._download(job, job_id, zip_path)
             try:
                 safe_extract_zip(zip_path, dataset_dir)
-                data_yaml = rewrite_data_yaml(dataset_dir)
+                data_yaml = prepare_data_yaml(dataset_dir, val_ratio=float(params.get("val_ratio") or 0.15))
             except RemoteCallError:
                 raise
             except Exception as exc:
