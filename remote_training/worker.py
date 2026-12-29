@@ -461,6 +461,7 @@ class RemoteWorker:
         self.registered = False
         self.last_poll_at = 0.0
         self.last_error = ""
+        self._connection_error = ""
         self.current_job = ""
         self.jobs_done = 0
         self.jobs_error = 0
@@ -974,6 +975,11 @@ class RemoteWorker:
                 self.last_poll_at = time.time()
                 data = self.client.poll(self.poll_wait)
                 backoff = 1.0
+                if self._connection_error:
+                    # 短暂网络/502 恢复后不要继续把旧错误展示为当前状态
+                    if self.last_error == self._connection_error:
+                        self.last_error = ""
+                    self._connection_error = ""
                 if data.get("type") == "job" and isinstance(data.get("job"), dict):
                     self.handle_job(data["job"])
                 elif data.get("type") == "idle":
@@ -993,7 +999,8 @@ class RemoteWorker:
                 self._clear_state()
                 return 2
             except RemoteCallError as exc:
-                self.last_error = str(exc)
+                self._connection_error = str(exc)
+                self.last_error = self._connection_error
                 self._log(f"服务端拒绝请求：{exc}")
                 time.sleep(min(backoff, 10.0))
                 backoff = min(backoff * 2, 10.0)
@@ -1005,7 +1012,8 @@ class RemoteWorker:
                 except Exception:
                     pass
             except Exception as exc:
-                self.last_error = str(exc)
+                self._connection_error = str(exc)
+                self.last_error = self._connection_error
                 self._log(f"连接异常：{exc}（{backoff:.0f}s 后重试）")
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 10.0)
